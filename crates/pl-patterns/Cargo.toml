@@ -1,0 +1,16 @@
+[package]
+name = "pl-patterns"
+description = "Calibration artifact generators that sweep one parameter within a single print."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+serde.workspace = true
+
+[lints]
+workspace = true
+
+[dev-dependencies]
+pl-gcode.workspace = true

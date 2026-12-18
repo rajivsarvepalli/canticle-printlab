@@ -1,0 +1,30 @@
+{
+  "lines": 55,
+  "layers": 1,
+  "height_mm": 0.2,
+  "filament_mm": 13.304000000000006,
+  "min_minutes": 0.23763304330004933,
+  "layer_stats": [],
+  "retractions": 5,
+  "median_travel_mm": 30.0,
+  "flow": {
+    "ceiling_mm3_s": 8.0,
+    "max_observed_mm3_s": 3.9999837587979914,
+    "max_layer": 0,
+    "max_byte": 197,
+    "violating_moves": 0,
+    "extruding_moves": 20,
+    "violating_layer_range": null,
+    "violation_rate": 0.0
+  },
+  "firmware_overrides": [
+    "SET_PRESSURE_ADVANCE ADVANCE=0.000",
+    "SET_PRESSURE_ADVANCE ADVANCE=0.200",
+    "SET_PRESSURE_ADVANCE ADVANCE=0.400",
+    "SET_PRESSURE_ADVANCE ADVANCE=0.600",
+    "SET_PRESSURE_ADVANCE ADVANCE=0.800",
+    "SET_PRESSURE_ADVANCE ADVANCE=0.400",
+    "M104 S0",
+    "M140 S0"
+  ]
+}

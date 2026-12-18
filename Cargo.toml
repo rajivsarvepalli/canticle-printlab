@@ -1,0 +1,29 @@
+[workspace]
+resolver = "2"
+members = ["crates/*"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/rajivsarvepalli/printlab"
+
+[workspace.dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+thiserror = "2"
+
+pl-gcode = { path = "crates/pl-gcode" }
+pl-measure = { path = "crates/pl-measure" }
+pl-patterns = { path = "crates/pl-patterns" }
+pl-moonraker = { path = "crates/pl-moonraker" }
+pl-causal = { path = "crates/pl-causal" }
+pl-ledger = { path = "crates/pl-ledger" }
+pl-loop = { path = "crates/pl-loop" }
+
+[workspace.lints.rust]
+unsafe_code = "forbid"
+missing_docs = "warn"
+
+[profile.release]
+lto = "thin"

@@ -1,0 +1,56 @@
+{
+  "$comment": "Copy to ~/.config/printlab/printlab.json. JSON, not TOML, so the skeleton needs no config-format dependency; see docs/DATA.md for why every field here exists.",
+
+  "printer": {
+    "name": "voron-2-4",
+    "moonraker_url": "http://voron24.local:7125",
+    "gcodes_dir": "printlab/",
+    "print_start_macro": "PRINT_START",
+    "nozzle_mm": 0.4,
+    "layer_height_mm": 0.2,
+    "filament_diameter_mm": 1.75
+  },
+
+  "flow": {
+    "$comment": "Measure this. Extrude fast at each temperature and weigh the output per second; a datasheet number is a guess about a different hotend.",
+    "ceiling_mm3_s": 14.0,
+    "ceiling_curve": [
+      [200.0, 8.0],
+      [220.0, 11.0],
+      [240.0, 14.0],
+      [260.0, 17.0]
+    ]
+  },
+
+  "camera": {
+    "name": "bed-cam-1",
+    "snapshot_url": "http://cam.local:8080/?action=snapshot",
+    "calibration_file": "data/calibration/bed-cam-1.json",
+    "calibration_max_age_days": 7
+  },
+
+  "budget": {
+    "max_print_minutes": 60.0,
+    "max_iterations": 4,
+    "$comment": "Calibration artifacts overfit: a value that wins on a strip still has to survive a real part before it is written to printer.cfg.",
+    "require_real_part_validation": true
+  },
+
+  "control": {
+    "artifact": "control_cube@1",
+    "session_required": true,
+    "limits": {
+      "line_width_mm": [0.395, 0.405],
+      "mass_g": [6.15, 6.27]
+    }
+  },
+
+  "reasoner": {
+    "$comment": "The only place a model is called. It receives measurements and feature JSON, never an image or a G-code file.",
+    "endpoint": "http://127.0.0.1:11434/api/chat",
+    "model": "qwen2.5-coder:32b",
+    "samples": 5,
+    "temperature": 0.6,
+    "$comment_samples": "Five verdicts at temperature > 0: the majority is the answer, the disagreement is the uncertainty. If they disagree, you need a measurement, not a better prompt."
+  }
+}

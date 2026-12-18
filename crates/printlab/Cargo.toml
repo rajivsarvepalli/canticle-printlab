@@ -1,0 +1,20 @@
+[package]
+name = "printlab"
+description = "Closed-loop Klipper print debugger: measure, hypothesize, test, fit."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+pl-gcode.workspace = true
+pl-measure.workspace = true
+pl-patterns.workspace = true
+pl-moonraker.workspace = true
+pl-causal.workspace = true
+pl-ledger.workspace = true
+pl-loop.workspace = true
+serde_json.workspace = true
+
+[lints]
+workspace = true
