@@ -1,0 +1,264 @@
+//! `printlab serve` and `printlab doctor` — run the website, and prove the
+//! wiring without rendering a page.
+//!
+//! Both take the same config resolution, so what `doctor` reports is exactly
+//! what `serve` will use: same file, same environment overrides, same secrets.
+
+use crate::flag;
+use pl_config::Config;
+use pl_web::{App, Backend as _, Live};
+use std::io::Read;
+
+/// Where the config comes from: `--config PATH`, else `$PRINTLAB_CONFIG`,
+/// else `./config/printlab.json`, else `~/.config/printlab/printlab.json`,
+/// else the environment alone.
+///
+/// The order matters for containers: a mounted file wins over defaults, and an
+/// environment override wins over both (`pl_config::Config::load`).
+pub fn config_from_args(args: &[String]) -> Result<Config, String> {
+    if let Some(path) = flag(args, "--config") {
+        if path == "-" {
+            let mut text = String::new();
+            std::io::stdin()
+                .read_to_string(&mut text)
+                .map_err(|e| format!("read stdin: {e}"))?;
+            let mut cfg = Config::from_json(&text, "<stdin>").map_err(|e| e.to_string())?;
+            cfg.overlay_env(|k| std::env::var(k).ok())
+                .and_then(|()| cfg.resolve_secrets(|k| std::env::var(k).ok()))
+                .and_then(|()| cfg.validate())
+                .map_err(|e| e.to_string())?;
+            return Ok(cfg);
+        }
+        return Config::load(std::path::Path::new(&path)).map_err(|e| e.to_string());
+    }
+    let candidates: Vec<std::path::PathBuf> = ["PRINTLAB_CONFIG"]
+        .iter()
+        .filter_map(|k| std::env::var(k).ok())
+        .map(std::path::PathBuf::from)
+        .chain(
+            ["config/printlab.json", "printlab.json"]
+                .iter()
+                .map(std::path::PathBuf::from),
+        )
+        .chain(
+            std::env::var("HOME")
+                .ok()
+                .map(|h| std::path::PathBuf::from(h).join(".config/printlab/printlab.json")),
+        )
+        .collect();
+    if let Some(path) = candidates.iter().find(|p| p.exists()) {
+        eprintln!("config: {}", path.display());
+        return Config::load(path).map_err(|e| e.to_string());
+    }
+    eprintln!(
+        "config: none of {} found; using the environment",
+        candidates
+            .iter()
+            .map(|p| p.display().to_string())
+            .collect::<Vec<_>>()
+            .join(", ")
+    );
+    Config::from_env().map_err(|e| e.to_string())
+}
+
+/// Bind the web service and serve until interrupted.
+pub fn serve_cmd(args: &[String]) -> Result<(), String> {
+    let mut cfg = config_from_args(args)?;
+    if let Some(bind) = flag(args, "--bind") {
+        cfg.web.bind = bind;
+    }
+    if let Some(model) = flag(args, "--model") {
+        cfg.llm.model = model;
+        cfg.validate().map_err(|e| e.to_string())?;
+    }
+    init_tracing();
+    // Log the resolved config on startup, because "which printer was that
+    // again?" should never require reading a file inside a container.
+    println!("{cfg}");
+    println!();
+    println!(
+        "  printlab serving on http://{} (Ctrl-C to stop)",
+        cfg.web.bind
+    );
+    println!(
+        "  {} printer(s), model {} via {}",
+        cfg.printers.len(),
+        cfg.llm.model,
+        cfg.llm.responses_url()
+    );
+    if cfg.llm.api_key.is_none() {
+        println!("  note: no llm api key configured (fine for llama.cpp, not for a gateway)");
+    }
+
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .map_err(|e| format!("runtime: {e}"))?;
+    runtime
+        .block_on(async {
+            let app = App::new(Live::new(cfg.clone()));
+            if let Err(e) = pl_web::serve(app).await {
+                eprintln!("error: bind {}: {e}", cfg.web.bind);
+                return Err(());
+            }
+            Ok(())
+        })
+        .map_err(|()| "serve failed".to_string())
+}
+
+/// Ask every printer and the model endpoint what they think of each other.
+pub fn doctor_cmd(args: &[String]) -> Result<(), String> {
+    let cfg = config_from_args(args)?;
+    init_tracing();
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .map_err(|e| format!("runtime: {e}"))?;
+    runtime.block_on(async move {
+        println!("{cfg}");
+        println!();
+        let live = Live::new(cfg.clone());
+        let mut bad = 0usize;
+        for p in &cfg.printers {
+            let h = pl_printers::health(&moonraker(&live), p).await;
+            let mark = if h.ok() { "ok  " } else { "FAIL" };
+            if !h.ok() {
+                bad += 1;
+            }
+            println!(
+                "  [{mark}] {:<16} {} {}{}",
+                p.name,
+                h.klippy_state,
+                h.label,
+                h.problem.map(|m| format!(" — {m}")).unwrap_or_default()
+            );
+        }
+        // The model probe is a `GET /models`: free, and it separates "wrong URL"
+        // from "server up but the model id is wrong", which is the failure that
+        // costs a whole diagnosis to discover otherwise.
+        match live.probe_llm().await {
+            Ok(models) => {
+                let ids: Vec<String> = models
+                    .as_array()
+                    .map(|a| {
+                        a.iter()
+                            .filter_map(|m| m.get("id").and_then(serde_json::Value::as_str))
+                            .map(str::to_string)
+                            .take(12)
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                let have = ids.iter().any(|id| id == &cfg.llm.model);
+                println!(
+                    "  [{}] llm {} at {}",
+                    if have { "ok  " } else { "WARN" },
+                    if have {
+                        format!("{:?} is offered", cfg.llm.model)
+                    } else {
+                        format!("{:?} NOT in the list", cfg.llm.model)
+                    },
+                    cfg.llm.models_url()
+                );
+                if !ids.is_empty() {
+                    println!("        offered: {}", ids.join(", "));
+                }
+                if !have {
+                    bad += 1;
+                }
+            }
+            Err(e) => {
+                println!("  [FAIL] llm {}: {e}", cfg.llm.models_url());
+                bad += 1;
+            }
+        }
+        println!();
+        println!(
+            "  prompt: {} bytes of instructions, {} catalog settings, {} sample(s)",
+            pl_diagnose::instructions(&cfg).len(),
+            pl_orca::catalog().len(),
+            cfg.llm.samples
+        );
+        println!(
+            "  limits: {} images, {} MiB each, {} MiB gcode, record {}",
+            cfg.web.max_images,
+            cfg.web.max_image_bytes / 1048576,
+            cfg.web.max_gcode_bytes / 1048576,
+            cfg.web.record_path.as_deref().unwrap_or("(off)")
+        );
+        if bad > 0 {
+            Err(format!("{bad} problem(s) found"))
+        } else {
+            println!("  everything answers");
+            Ok(())
+        }
+    })
+}
+
+/// `printlab ping [URL]` — the container health check.
+///
+/// It asks the listening socket rather than looking for the process, because
+/// "bound but wedged" is the failure mode worth catching. `curl` is not in the
+/// runtime image and this way never needs to be.
+pub fn ping_cmd(args: &[String]) -> Result<(), String> {
+    let url = args
+        .first()
+        .cloned()
+        .unwrap_or_else(|| "http://127.0.0.1:8130/healthz".into());
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .map_err(|e| e.to_string())?;
+    runtime.block_on(async move {
+        let client = reqwest::Client::builder()
+            .timeout(std::time::Duration::from_secs(4))
+            .build()
+            .map_err(|e| e.to_string())?;
+        let started = std::time::Instant::now();
+        let resp = client
+            .get(&url)
+            .send()
+            .await
+            .map_err(|e| format!("{url}: {e}"))?;
+        let status = resp.status();
+        let body = resp.text().await.unwrap_or_default();
+        if !status.is_success() {
+            return Err(format!("{url}: {status}"));
+        }
+        let parsed: serde_json::Value =
+            serde_json::from_str(&body).map_err(|e| format!("{url}: not JSON ({e})"))?;
+        if parsed.get("status").and_then(serde_json::Value::as_str) != Some("ok") {
+            return Err(format!("{url}: {parsed}"));
+        }
+        println!(
+            "{url} ok in {} ms ({} printer(s), model {})",
+            started.elapsed().as_millis(),
+            parsed
+                .get("printers")
+                .and_then(serde_json::Value::as_u64)
+                .unwrap_or(0),
+            parsed
+                .get("model")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or("?"),
+        );
+        Ok(())
+    })
+}
+
+/// The shared transport inside a `Live` backend.
+fn moonraker(live: &Live) -> pl_printers::Http {
+    live.moonraker.clone()
+}
+
+/// One-line env-filter subscriber, defaulting to `info` unless `RUST_LOG` says
+/// otherwise. Container logs should be readable without a restart.
+fn init_tracing() {
+    use tracing_subscriber::EnvFilter;
+    let filter = EnvFilter::try_from_default_env()
+        .unwrap_or_else(|_| EnvFilter::new("info,pl_web=info,hyper=warn,rustls=warn"));
+    // A second call (a test, or a CLI command run twice) must not panic.
+    let _ = tracing_subscriber::fmt()
+        .with_env_filter(filter)
+        .with_target(false)
+        .try_init();
+}

@@ -1,43 +1,99 @@
 # printlab
 
-A closed-loop debugger for Klipper prints: **measure** the artifact, **localize**
-the defect, **hypothesize** a cause, **print the test** that best separates the
-candidates, **fit** the parameter, repeat.
+A closed-loop debugger for Klipper prints, with a working front door:
+**give it a printer, the G-code that failed, and a few photos — get back the
+OrcaSlicer settings to change, in the order to try them.**
 
-The premise, stated once:
+```sh
+cp .env.example .env          # printer URLs, model endpoint, model id
+docker compose up -d --build  # no config file required
+open http://localhost:8130
+```
+
+The web service runs on any host that can see your printers; the model can live
+somewhere else entirely (any OpenAI-compatible **Responses API** — llama.cpp,
+Ollama, LM Studio, vLLM, or a gateway — with a base URL and an optional API key).
+Multiple printers, one config file or one environment variable.
+[`docs/SERVICE.md`](docs/SERVICE.md) is the deployment and API reference.
+
+The premise, unchanged, still governs everything:
 
 > **The model is the scientist, not the microscope.**
 
 Asking an LLM to debug a print from a photo and a 30 MB G-code file asks it to
 localize, classify, attribute, and decide in one shot — with no units, no
 repeatability, and no way to be wrong. It works sometimes because it is good at
-two of those four jobs. This splits them: deterministic code turns images into
-millimetres and G-code into physical quantities, and the model only ever reasons
-over numbers.
+two of those four jobs. This splits them: deterministic code turns a G-code file
+into physical quantities and constrains the answer to settings that exist, and
+the model only ever reasons over numbers plus a picture.
 
-Read [`docs/DESIGN.md`](docs/DESIGN.md) first. Then
+Read [`docs/DESIGN.md`](docs/DESIGN.md) for the reasoning,
+[`docs/SERVICE.md`](docs/SERVICE.md) for the service,
 [`docs/MEASUREMENT.md`](docs/MEASUREMENT.md) for what to measure,
 [`docs/LOOP.md`](docs/LOOP.md) for the protocol, and
 [`docs/DATA.md`](docs/DATA.md) for the schemas.
 
-## Try the parts that already work
+## What you get back
 
-```sh
-cargo run --bin printlab -- features examples/patterns/corner_grid.gcode --flow-ceiling 8
-cargo run --bin printlab -- sweep line-width --out /tmp/strip.gcode
-cargo run --bin printlab -- plan
-cargo test --workspace
+```jsonc
+// POST /api/diagnose → 200 OK   (keys asserted by crates/pl-web/tests/api.rs)
+{
+  "id": "diag-20261221T183012Z-004",
+  "diagnosis": {
+    "summary": "Flow is 34% above the measured melt ceiling on the outer walls…\n[2 of 3 samples named under_extrusion first; the rest named over_extrusion (1)]",
+    "causes": [
+      { "fault": "under_extrusion", "param": "filament_max_volumetric_speed",
+        "confidence": 0.7, "metric": "line_width_mm", "prediction": 0.33,
+        "evidence": "max_observed 28.4 mm³/s vs ceiling 21.0 at layer 214" }
+    ],
+    "changes": [{
+      "key": "filament_max_volumetric_speed", "label": "Max volumetric speed",
+      "path": "Prepare > Filament > Settings > Max volumetric speed",
+      "value": 18.0, "unit": "mm³/s", "direction": "down",
+      "support": 2, "confidence": 0.68,
+      "runtime_script": null
+    }],
+    "rejected": [{ "setting": "intermediate_layer_retract",
+                   "reason": "not an OrcaSlicer setting in the catalog" }],
+    "cannot_tell_apart": ["under_extrusion vs over_extrusion"],
+    "measurements_needed": ["line width at the outer wall, mm"],
+    "agreement": { "requested": 3, "usable": 3, "primary": "under_extrusion",
+                   "votes": 2, "fraction": 0.66,
+                   "per_sample": ["under_extrusion", "under_extrusion", "over_extrusion"] }
+  },
+  "recommended_tests": [{ "id": "line_width_strip@1", "metric": "line_width_mm",
+    "minutes": 3.0, "separates": ["under_extrusion", "over_extrusion"],
+    "why": "the causes disagree about line_width_mm by 0.140, which one 3-minute print settles",
+    "generate": "printlab sweep line-width --out line_width_strip@1.gcode" }],
+  "evidence": { "file": { "layers": 214, "flow": { "max_observed_mm3_s": 28.4 } },
+                "state": { "config": { "extruder": { "pressure_advance": 0.04 } } },
+                "image_count": 2 },
+  "warnings": ["the melt ceiling for voron is assumed, not measured: the flow verdict is provisional"]
+}
 ```
 
-- **`features`** parses G-code and reports mm³/s per move against a melt ceiling,
-  layer statistics, retractions, and the byte offset of the worst line. This finds
-  real bugs today and needs no hardware. `examples/patterns/features.sample.json`
-  is its output for the shipped sweep.
-- **`sweep`** generates an artifact that sweeps one parameter *within one print* —
-  a flow-multiplier ladder by scaling `E`, and a `SET_PRESSURE_ADVANCE` ladder by
-  runtime command, so no re-slice and no second uncontrolled variable.
-- **`plan`** runs the controller over a worked example, with no printer, camera,
-  or API key, and prints the action trace:
+`GET /api/diagnose` also returns `text`, the same plain-text report
+`printlab diagnose` prints, so a Klipper macro can `curl` it into a notification.
+
+## Why the answer is checkable
+
+- **The file is never sent to the model.** `pl-gcode` parses it into <2 KB of
+  physical quantities — requested volumetric flow per layer against your hotend's
+  melt ceiling, retraction counts, travel distribution, runtime overrides, byte
+  offsets of the worst layers. `printlab diagnose --gcode x.gcode --no-llm` prints
+  exactly what would have been sent.
+- **Settings must exist.** Every `changes[].setting` is resolved against
+  `pl-orca`'s 56-setting catalog — real OrcaSlicer config keys, real UI paths,
+  sane bounds, and the aliases models type (`flow`, `pa`, `jerk`, `wall_loops`).
+  Anything else is dropped and listed as dropped, in front of you.
+- **Values are clamped and quantized** to what a human can dial in, with the
+  original shown when a clamp fired.
+- **The verdict is sampled N times.** The spread is reported as the answer's error
+  bar. Three samples naming three faults is a *finding* about the evidence, not a
+  prompt bug — and it is what promotes the discriminating test to the top of the
+  report.
+- **Every cause must predict a number**, so `pl-causal` can rank *which print
+  separates them* by `separation × coverage / minutes`:
 
 ```text
 0 PrintControl { artifact: "control_cube@1" }
@@ -52,36 +108,63 @@ cargo test --workspace
 Step 3 is the whole idea: both available tests measure line width, one costs three
 minutes and one costs ninety-five, and the ranking picks the cheap one *because
 the two leading hypotheses disagree about it by 0.14 mm*. Step 6 is the budget
-guard refusing to print anyway.
+guard refusing to print anyway. `printlab plan` reproduces that trace with no
+printer, no camera, and no API key.
+
+## Try the parts
+
+```sh
+cargo run --bin printlab -- serve                      # the website
+cargo run --bin printlab -- doctor                     # can I reach anything?
+cargo run --bin printlab -- diagnose --gcode f.gcode --image a.jpg --printer voron
+cargo run --bin printlab -- diagnose --gcode f.gcode --no-llm   # evidence only
+cargo run --bin printlab -- orca --key flow            # resolve a setting name
+cargo run --bin printlab -- features examples/patterns/corner_grid.gcode --flow-ceiling 8
+cargo run --bin printlab -- sweep line-width --out /tmp/strip.gcode
+cargo run --bin printlab -- plan
+cargo test --workspace                                 # 168 tests, no hardware
+./scripts/smoke.sh
+```
 
 ## Layout
 
-| Crate | Role |
-|---|---|
-| [`pl-gcode`](crates/pl-gcode) | G-code → physical quantities. **Working.** |
-| [`pl-measure`](crates/pl-measure) | Images → millimetres. Traits, `Scale`, and a tested side-profile localizer; no vision backend on purpose. |
-| [`pl-patterns`](crates/pl-patterns) | Sweep-in-one-print artifact generators. **Working.** |
-| [`pl-moonraker`](crates/pl-moonraker) | Typed JSON-RPC builders + `Tunable`, the runtime knobs. Transport injected. |
-| [`pl-causal`](crates/pl-causal) | Fault graph and discriminating-test ranking. **Working.** |
-| [`pl-ledger`](crates/pl-ledger) | Pre-registered predictions, and the one-variable guard. **Working.** |
-| [`pl-loop`](crates/pl-loop) | Pure state machine + the `Reasoner` seam. **Working.** |
-| [`printlab`](crates/printlab) | CLI. |
+| Crate | Layer | Role |
+|---|---|---|
+| [`pl-web`](crates/pl-web) | C | axum API + the embedded page. **Working.** |
+| [`pl-diagnose`](crates/pl-diagnose) | C | evidence → prompt → N samples → validated Orca changes. **Working.** |
+| [`pl-llm`](crates/pl-llm) | C | Responses API client, defensive JSON extraction, sampling. **Working.** |
+| [`pl-orca`](crates/pl-orca) | – | the OrcaSlicer vocabulary the model may name, with bounds and Klipper equivalents. **Working.** |
+| [`pl-printers`](crates/pl-printers) | – | Moonraker over HTTP for N printers: list, download, live config. **Working.** |
+| [`pl-config`](crates/pl-config) | – | one config file + environment overrides; secrets stay in env. **Working.** |
+| [`pl-gcode`](crates/pl-gcode) | B | G-code → physical quantities. **Working.** |
+| [`pl-patterns`](crates/pl-patterns) | A/C | sweep-in-one-print artifact generators. **Working.** |
+| [`pl-causal`](crates/pl-causal) | C | fault graph and discriminating-test ranking. **Working.** |
+| [`pl-ledger`](crates/pl-ledger) | – | pre-registered predictions, and the one-variable guard. **Working.** |
+| [`pl-loop`](crates/pl-loop) | C | pure state machine + the `Reasoner` seam. **Working.** |
+| [`pl-measure`](crates/pl-measure) | A | traits, `Scale`, and a tested side-profile localizer; no vision backend on purpose. |
+| `printlab` | – | the CLI: `serve`, `diagnose`, `doctor`, `ping`, `orca`, `features`, `sweep`, `plan`, `ledger`, `check`. |
 
 ## Not built yet
 
 Honest list, because these are where the work is:
 
 - `pl-measure-opencv`: ArUco pixel→mm, corner radius, string mass, blob count.
-  Implements `PhysicalMeasure`; nothing above it changes when it lands.
+  Implements `PhysicalMeasure`; nothing above it changes when it lands. Until
+  then the service reasons about what the file *asked for*, not what the print
+  *achieved* — which is why `measurements_needed` is the most important box in
+  the report.
 - A G-code rasterizer for residual images (expected vs. actual → the layer index).
-- A `Reasoner` implementation, and the `samples: 5` self-consistency it needs.
-- The fault-injection corpus. Until it exists nothing here has a measured
-  accuracy, which is the exact complaint that motivated the project.
+- The fault-injection corpus. Every diagnosis is already appended to
+  `data/diagnoses.jsonl` as one labelled-ready JSON line; a few dozen runs where
+  you know the true cause turns this into a measured accuracy.
+- Feeding `recommended_tests` back into `pl-loop`: the report tells you which
+  artifact to print (`printlab sweep line-width`) and which runtime lines to send;
+  the closed loop still has to be driven by hand.
 - Ledger write-back of accepted values into a tuning file, with the
   real-part-validation gate.
 
-`scripts/smoke.sh` runs the three checks. `examples/klipper/printlab.cfg` is the
-printer side: first-layer watch plus the runtime tune macros.
+`scripts/smoke.sh` runs the gates. `examples/klipper/printlab.cfg` is the printer
+side: first-layer watch plus the runtime tune macros.
 
 ## Ground rules
 
@@ -94,6 +177,10 @@ confident nonsense:
    "Looks better" is not evidence.
 4. A failed control artifact stops the session. The instrument drifted; today's
    findings are not real.
-5. Log the spool and its dryness. Faults that refuse to reproduce are usually
-   wet filament, and no camera will ever tell you that.
+5. Log the spool and its dryness. Faults that refuse to reproduce are usually wet
+   filament, and no camera will ever tell you that.
 6. Calibrate on a sweep, confirm on a real part. Calibration artifacts overfit.
+7. Never let a model name a setting it was not given. Unvalidated names are
+   dropped and reported, not trusted.
+8. No authentication on the web service, by design: it belongs on your LAN. If it
+   must be reachable from further away, put a proxy with auth in front of it.

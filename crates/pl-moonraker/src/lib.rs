@@ -11,7 +11,7 @@
 //! re-slice, no second uncontrolled variable. `Tunable` enumerates exactly those.
 
 use serde::Serialize;
-use serde_json::{Value, json};
+use serde_json::{json, Value};
 use thiserror::Error;
 
 /// Errors building or interpreting a Moonraker call.
@@ -269,7 +269,8 @@ mod tests {
         );
         assert!(matches!(e, Err(Error::Rpc { code: -32601, .. })));
         assert_eq!(
-            Request::parse_response(&json!({"result": {"temperature": 200.0}})).unwrap()["temperature"],
+            Request::parse_response(&json!({"result": {"temperature": 200.0}})).unwrap()
+                ["temperature"],
             200.0
         );
         assert!(matches!(

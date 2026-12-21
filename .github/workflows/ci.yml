@@ -1,0 +1,56 @@
+name: ci
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  test:
+    name: build, test, clippy, smoke
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@v2
+      - name: fmt
+        run: cargo fmt --all --check
+      - name: build
+        run: cargo build --workspace --locked
+      - name: test
+        run: cargo test --workspace --locked
+      - name: clippy
+        run: cargo clippy --workspace --all-targets --locked -- -D warnings
+      # Boots the real service on a socket and asks it questions, including the
+      # routes that must not leak the model key.
+      - name: smoke
+        run: ./scripts/smoke.sh
+
+  docker:
+    name: the image builds
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: docker/setup-buildx-action@v3
+      - uses: docker/build-push-action@v6
+        with:
+          context: .
+          push: false
+          tags: canticle-printlab:ci
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+      # The health check has to work in the image, since compose depends on it.
+      - name: health check inside the image
+        run: |
+          docker run --rm -d --name pl -e PRINTLAB_PRINTERS=ci=http://127.0.0.1:1 \
+            -e PRINTLAB_LLM_BASE_URL=http://127.0.0.1:1/v1 -e PRINTLAB_MODEL=ci \
+            -p 18130:8130 canticle-printlab:ci serve
+          for i in $(seq 1 30); do
+            if docker exec pl printlab ping http://127.0.0.1:8130/healthz; then ok=1; break; fi
+            sleep 1
+          done
+          [ "${ok:-}" = "1" ] || { docker logs pl; exit 1; }
+          docker exec pl printlab ping http://127.0.0.1:8130/healthz | grep -q 'ok in'
+          docker rm -f pl

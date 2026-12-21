@@ -1,0 +1,15 @@
+[package]
+name = "pl-orca"
+description = "The OrcaSlicer setting vocabulary: what the model is allowed to name, and where it lives in the UI."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+pl-moonraker.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+
+[lints]
+workspace = true

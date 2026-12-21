@@ -1,0 +1,101 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>printlab — what to change in OrcaSlicer</title>
+    <meta
+      name="description"
+      content="Photos plus the G-code that failed, turned into the OrcaSlicer settings to change."
+    />
+    <link rel="stylesheet" href="/style.css" />
+    <link
+      rel="icon"
+      href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'><text y='26' font-size='26'>%F0%9F%94%AC</text></svg>"
+    />
+  </head>
+  <body>
+    <header>
+      <div class="brand">
+        <span class="mark">▚</span>
+        <h1>printlab</h1>
+        <span class="tag">photos + the file that failed → what to change in OrcaSlicer</span>
+      </div>
+      <div class="head-right">
+        <span id="model" class="chip" title="configured model endpoint">…</span>
+        <a id="doctor-link" class="chip link" href="/api/doctor" target="_blank" rel="noreferrer"
+          >doctor</a
+        >
+      </div>
+    </header>
+
+    <nav id="printers" class="pills" aria-label="printers"></nav>
+
+    <main>
+      <section class="col">
+        <h2><span class="num">1</span> The file that failed</h2>
+        <p class="hint">
+          Read off the printer through Moonraker, then measured here. The model
+          never sees the G-code — only a few kilobytes of numbers derived from it.
+        </p>
+        <input
+          id="file-search"
+          class="search"
+          type="search"
+          placeholder="filter files…"
+          autocomplete="off"
+        />
+        <ul id="files" class="files" aria-live="polite">
+          <li class="empty">loading…</li>
+        </ul>
+        <button id="refresh" class="ghost" type="button">rescan</button>
+      </section>
+
+      <section class="col">
+        <h2><span class="num">2</span> What it looks like</h2>
+        <p class="hint">
+          Best shots: the defect close up, the whole part on the bed, and a side
+          view of the layer band where it started.
+        </p>
+        <label id="drop" class="drop" for="picker">
+          <input id="picker" type="file" accept="image/*" multiple hidden />
+          <span id="drop-text">drop photos here, or click to choose</span>
+        </label>
+        <ul id="thumbs" class="thumbs"></ul>
+
+        <h2><span class="num">3</span> What you noticed</h2>
+        <textarea
+          id="notes"
+          rows="4"
+          placeholder="e.g. started on layer 210 after the filament change; left wall only; PETG, dried 6h ago"
+        ></textarea>
+
+        <div class="go">
+          <button id="diagnose" type="button" disabled>Diagnose</button>
+          <span id="status" class="status" aria-live="polite"></span>
+        </div>
+      </section>
+
+      <section class="col wide">
+        <h2><span class="num">4</span> What to change</h2>
+        <div id="result" class="result">
+          <p class="placeholder">
+            Nothing yet. Recommendations are checked against the real OrcaSlicer
+            catalog — a setting the model invents is dropped and listed under
+            “not usable”, never quietly applied.
+          </p>
+        </div>
+      </section>
+    </main>
+
+    <footer>
+      <span
+        >Change <strong>one</strong> thing per print. A suggestion is a hypothesis
+        until a measurement says otherwise.</span
+      >
+      <span id="record-note"></span>
+    </footer>
+
+    <script src="/app.js"></script>
+  </body>
+</html>

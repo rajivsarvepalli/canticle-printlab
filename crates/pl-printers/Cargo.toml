@@ -1,0 +1,20 @@
+[package]
+name = "pl-printers"
+description = "Moonraker over HTTP for N printers: list files, fetch a G-code, read live config."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+pl-config.workspace = true
+pl-moonraker.workspace = true
+reqwest.workspace = true
+futures-util = "0.3"
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+
+[lints]
+workspace = true

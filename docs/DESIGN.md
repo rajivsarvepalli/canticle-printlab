@@ -176,11 +176,21 @@ testable without a camera.
 ## 7. Build order
 
 1. `pl_gcode::flow` feature JSON (no hardware). Find real bugs on old prints today.
-2. Pixel→mm + line-width/flow reader. First closed number.
-3. Fault-injection corpus generation + ledger. Now you have a metric.
-4. Pattern generators + `pl-loop` with the discriminating-test ranker.
-5. Residual-image localizer (rasterize gcode, subtract).
-6. VLM as fallback labeler for unmeasured faults, and as test author.
+2. ~~Pixel→mm + line-width/flow reader. First closed number.~~ **Reordered:** the
+   front door went first — `pl-orca` + `pl-llm` + `pl-diagnose` + `pl-web`, a
+   single-shot diagnosis from a photo and the real file
+   ([`SERVICE.md`](SERVICE.md)). It ships constrained and sampled rather than
+   open-ended, and every run appends a labelled-in-waiting line to
+   `data/diagnoses.jsonl`.
+3. Pixel→mm + line-width/flow reader. Still the missing number: without it the
+   pipeline reasons about what the file asked for, not what the print achieved.
+4. Fault-injection corpus generation + ledger. Now you have a metric — and step 2
+   is what generates its input cheaply.
+5. Pattern generators + `pl-loop` with the discriminating-test ranker. The ranker
+   exists and is used by the service; wiring a `recommended_tests` answer back
+   into a printed artifact is the remaining hand-off.
+6. Residual-image localizer (rasterize gcode, subtract).
+7. VLM as fallback labeler for unmeasured faults, and as test author.
 
 ## 8. Known traps
 

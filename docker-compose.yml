@@ -1,0 +1,51 @@
+# printlab on a host that can see the printers, with the model somewhere else.
+#
+#   cp .env.example .env   # then edit it
+#   docker compose up -d --build
+#   open http://localhost:8130
+#
+# Two things people get caught by, both spelled out below:
+#   * `*.local` (mDNS) does not resolve inside a bridge network on Linux. Use an
+#     IP, or switch to network_mode: host.
+#   * A model server on the *same* host as this container is reached at
+#     host.docker.internal (mapped below), never at 127.0.0.1.
+services:
+  printlab:
+    build: .
+    image: canticle-printlab:latest
+    container_name: printlab
+    restart: unless-stopped
+    ports:
+      - "${PRINTLAB_PORT:-8130}:8130"
+    environment:
+      # Either the mounted file or these variables; the variables win when both
+      # are set, because that is the point of putting them here.
+      PRINTLAB_CONFIG: /config/printlab.json
+      PRINTLAB_PRINTERS: ${PRINTLAB_PRINTERS:-}
+      PRINTLAB_LLM_BASE_URL: ${PRINTLAB_LLM_BASE_URL:?set PRINTLAB_LLM_BASE_URL in .env}
+      PRINTLAB_LLM_API_KEY: ${PRINTLAB_LLM_API_KEY:-}
+      PRINTLAB_MODEL: ${PRINTLAB_MODEL:?set PRINTLAB_MODEL in .env}
+      PRINTLAB_SAMPLES: ${PRINTLAB_SAMPLES:-3}
+      PRINTLAB_LLM_IMAGES: ${PRINTLAB_LLM_IMAGES:-1}
+      PRINTLAB_LLM_JSON_SCHEMA: ${PRINTLAB_LLM_JSON_SCHEMA:-1}
+      PRINTLAB_RECORD: /app/data/diagnoses.jsonl
+      RUST_LOG: ${RUST_LOG:-info}
+    volumes:
+      # Optional fleet config. The service starts fine without it, driven only
+      # by PRINTLAB_PRINTERS above.
+      - ./config:/config:ro
+      - ./data:/app/data
+    # Reach a model server running on the docker host.
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    # Linux only, and the simplest option if your printers are named `voron.local`:
+    #   network_mode: host
+    healthcheck:
+      test: ["CMD", "printlab", "ping", "http://127.0.0.1:8130/healthz"]
+      interval: 30s
+      timeout: 5s
+      start_period: 10s
+      retries: 3
+    labels:
+      org.opencontainers.image.title: "canticle-printlab"
+      org.opencontainers.image.description: "Photos + the G-code that failed -> the OrcaSlicer settings to change"

@@ -6,12 +6,20 @@ members = ["crates/*"]
 version = "0.1.0"
 edition = "2021"
 license = "MIT OR Apache-2.0"
-repository = "https://github.com/rajivsarvepalli/printlab"
+repository = "https://github.com/rajivsarvepalli/canticle-printlab"
 
 [workspace.dependencies]
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 thiserror = "2"
+
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "signal", "sync", "time"] }
+reqwest = { version = "0.13", default-features = false, features = ["rustls", "json", "webpki-roots", "stream"] }
+axum = { version = "0.8", features = ["multipart"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+base64 = "0.23"
+time = { version = "0.3", features = ["formatting", "parsing", "macros", "std"] }
 
 pl-gcode = { path = "crates/pl-gcode" }
 pl-measure = { path = "crates/pl-measure" }
@@ -20,6 +28,12 @@ pl-moonraker = { path = "crates/pl-moonraker" }
 pl-causal = { path = "crates/pl-causal" }
 pl-ledger = { path = "crates/pl-ledger" }
 pl-loop = { path = "crates/pl-loop" }
+pl-config = { path = "crates/pl-config" }
+pl-orca = { path = "crates/pl-orca" }
+pl-printers = { path = "crates/pl-printers" }
+pl-llm = { path = "crates/pl-llm" }
+pl-diagnose = { path = "crates/pl-diagnose" }
+pl-web = { path = "crates/pl-web" }
 
 [workspace.lints.rust]
 unsafe_code = "forbid"
@@ -27,3 +41,6 @@ missing_docs = "warn"
 
 [profile.release]
 lto = "thin"
+# Static assets are embedded with include_str!, so the release binary is the
+# whole deliverable: one file, one layer, no asset copying in the image.
+strip = true

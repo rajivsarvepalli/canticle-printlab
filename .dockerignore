@@ -1,0 +1,12 @@
+target/
+**/target/
+.git/
+.gitignore
+data/
+docs/
+examples/
+scripts/
+.env
+.env.local
+*.md
+!README.md

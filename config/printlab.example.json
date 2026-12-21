@@ -1,56 +1,75 @@
 {
-  "$comment": "Copy to ~/.config/printlab/printlab.json. JSON, not TOML, so the skeleton needs no config-format dependency; see docs/DATA.md for why every field here exists.",
+  "$comment": "Copy to config/printlab.json (mounted at /config/printlab.json in the container) or to ~/.config/printlab/printlab.json. Every field here can be overridden by the environment — see .env.example. Secrets belong in the environment, not in this file: use api_key_env, or just set PRINTLAB_LLM_API_KEY.",
 
-  "printer": {
-    "name": "voron-2-4",
-    "moonraker_url": "http://voron24.local:7125",
-    "gcodes_dir": "printlab/",
-    "print_start_macro": "PRINT_START",
-    "nozzle_mm": 0.4,
-    "layer_height_mm": 0.2,
-    "filament_diameter_mm": 1.75
-  },
-
-  "flow": {
-    "$comment": "Measure this. Extrude fast at each temperature and weigh the output per second; a datasheet number is a guess about a different hotend.",
-    "ceiling_mm3_s": 14.0,
-    "ceiling_curve": [
-      [200.0, 8.0],
-      [220.0, 11.0],
-      [240.0, 14.0],
-      [260.0, 17.0]
-    ]
-  },
-
-  "camera": {
-    "name": "bed-cam-1",
-    "snapshot_url": "http://cam.local:8080/?action=snapshot",
-    "calibration_file": "data/calibration/bed-cam-1.json",
-    "calibration_max_age_days": 7
-  },
-
-  "budget": {
-    "max_print_minutes": 60.0,
-    "max_iterations": 4,
-    "$comment": "Calibration artifacts overfit: a value that wins on a strip still has to survive a real part before it is written to printer.cfg.",
-    "require_real_part_validation": true
-  },
-
-  "control": {
-    "artifact": "control_cube@1",
-    "session_required": true,
-    "limits": {
-      "line_width_mm": [0.395, 0.405],
-      "mass_g": [6.15, 6.27]
+  "printers": [
+    {
+      "name": "voron",
+      "label": "Voron 2.4 — Grakata",
+      "url": "http://192.168.1.50:7125",
+      "$comment_url": "A base URL, scheme included, no path. Inside a bridge network prefer the IP: mDNS names like voron.local do not resolve there.",
+      "gcodes_root": "printlab/",
+      "nozzle_mm": 0.6,
+      "layer_height_mm": 0.3,
+      "filament_diameter_mm": 1.75,
+      "max_volumetric_speed_mm3_s": 21.0,
+      "$comment_flow": "MEASURE this: extrude fast at each temperature and weigh the output per second. A datasheet number is a guess about someone else's hotend, and the flow verdict in every report depends on it. Omit the key and reports say the ceiling is assumed.",
+      "flow_ceiling_curve": [
+        [200.0, 12.0],
+        [220.0, 16.0],
+        [240.0, 21.0],
+        [260.0, 24.0]
+      ]
+    },
+    {
+      "name": "mini",
+      "label": "Voron Mini",
+      "url": "http://192.168.1.51:7125",
+      "nozzle_mm": 0.4,
+      "layer_height_mm": 0.2,
+      "max_volumetric_speed_mm3_s": 14.0,
+      "$comment_moonraker_auth": "If Moonraker's authorization component is on, either set api_key here or — better — api_key_env and keep the value out of the file.",
+      "api_key_env": "VORON_MINI_MOONRAKER_KEY"
+    },
+    {
+      "$comment_print_start": "Off by default, and deliberately so: a page that can start a print unsupervised is a different risk class than one that can read. When you turn it on, that printer's /api/printers/NAME/start route opens up.",
+      "name": "rider",
+      "label": "Rider 100",
+      "url": "http://192.168.1.52:7125",
+      "allow_print_start": false
     }
+  ],
+
+  "llm": {
+    "$comment": "Any OpenAI-compatible Responses API. llama.cpp's llama-server, Ollama (http://host:11434/v1), LM Studio (:1234), vLLM, or a gateway. Give the base URL; printlab appends /responses.",
+    "base_url": "http://192.168.1.90:8000/v1",
+    "model": "qwen2.5-vl:7b",
+    "api_key_env": "PRINTLAB_LLM_API_KEY",
+    "$comment_samples": "Independent verdicts, aggregated. The spread is the answer's uncertainty: 3 samples naming 3 faults is a finding about the evidence, not a prompt failure. 1 means 'no agreement measured' and the report says so.",
+    "samples": 3,
+    "$comment_temperature": "Nonzero on purpose. At temperature 0 every sample is identical and agreement becomes a lie.",
+    "temperature": 0.6,
+    "max_output_tokens": 2000,
+    "timeout_secs": 180,
+    "$comment_json_schema": "false for a server that rejects a json_schema response format; the parser is lenient either way.",
+    "json_schema": true,
+    "$comment_send_images": "false for a text-only model: it is then told there are no photos rather than failing on an image part it cannot parse.",
+    "send_images": true,
+    "$comment_notes": "Appended to the system instructions. Say what is permanently true about your fleet here — materials, nozzle sizes, what you have already ruled out.",
+    "notes": "Both printers run PETG and PLA only. The Voron has a 0.6 mm nozzle. Filament is dried in a box; if moisture is suspected the report should say so rather than blame a slicer setting."
   },
 
-  "reasoner": {
-    "$comment": "The only place a model is called. It receives measurements and feature JSON, never an image or a G-code file.",
-    "endpoint": "http://127.0.0.1:11434/api/chat",
-    "model": "qwen2.5-coder:32b",
-    "samples": 5,
-    "temperature": 0.6,
-    "$comment_samples": "Five verdicts at temperature > 0: the majority is the answer, the disagreement is the uncertainty. If they disagree, you need a measurement, not a better prompt."
-  }
+  "web": {
+    "$comment_bind": "0.0.0.0 so the container is reachable. There is no authentication: keep this on your LAN or behind a reverse proxy that adds it.",
+    "bind": "0.0.0.0:8130",
+    "max_images": 6,
+    "max_image_bytes": 8388608,
+    "max_gcode_bytes": 67108864,
+    "$comment_record": "Every diagnosis is appended here as one JSON line. That file is the eval corpus this project exists to build: true causes you set yourself, matched against what the pipeline said.",
+    "record_path": "data/diagnoses.jsonl",
+    "$comment_save_images": "Off by default: photos of your workshop are your business. Turn it on to keep the corpus reproducible.",
+    "save_images": false
+  },
+
+  "$comment_flow": "Fallback melt ceiling for any printer that does not declare one, mm^3/s. Reports mark it ASSUMED and the prompt tells the model to weaken its flow verdict accordingly.",
+  "flow_ceiling_mm3_s": 14.0
 }

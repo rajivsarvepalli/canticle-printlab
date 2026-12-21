@@ -78,13 +78,13 @@ impl FlowCeiling {
         self.curve
             .windows(2)
             .find_map(|w| {
-            let ((t0, v0), (t1, v1)) = (w[0], w[1]);
-            (t0 <= temp_c && temp_c <= t1).then(|| {
-                let f = (temp_c - t0) / (t1 - t0);
-                v0 + f * (v1 - v0)
+                let ((t0, v0), (t1, v1)) = (w[0], w[1]);
+                (t0 <= temp_c && temp_c <= t1).then(|| {
+                    let f = (temp_c - t0) / (t1 - t0);
+                    v0 + f * (v1 - v0)
+                })
             })
-        })
-        .unwrap_or(self.flat_mm3_s)
+            .unwrap_or(self.flat_mm3_s)
     }
 }
 

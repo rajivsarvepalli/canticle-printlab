@@ -1,0 +1,33 @@
+[package]
+name = "pl-web"
+description = "The light website: pick a printer, pick its G-code, drop photos, get the settings to change."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+pl-config.workspace = true
+pl-diagnose.workspace = true
+pl-gcode.workspace = true
+pl-llm.workspace = true
+pl-moonraker.workspace = true
+pl-orca.workspace = true
+pl-printers.workspace = true
+axum.workspace = true
+base64.workspace = true
+futures-util = "0.3"
+reqwest.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+time.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+
+[dev-dependencies]
+tower = { version = "0.5", features = ["util"] }
+http-body-util = "0.1"
+
+[lints]
+workspace = true

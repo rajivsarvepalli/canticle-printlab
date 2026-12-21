@@ -1,25 +1,102 @@
 #!/usr/bin/env bash
-# The three checks this repo gates on. Run it before pushing.
+# The gates this repo holds itself to. Run it before pushing.
+#
+# Everything here runs with no printer, no camera and no API key. The web service
+# is started for real, on a spare port, and asked questions over a socket —
+# because "it compiles" is not usually what is broken.
 set -euo pipefail
 cd "$(dirname "$0")/.."
+
+PORT=${PORT:-18777}
+BIN=./target/debug/printlab
 
 echo "build"
 cargo build --workspace --locked
 
 echo "test"
-cargo test --workspace --locked
+cargo test --workspace --locked | grep -E '^test result' | awk -F'[ ;]' '{t+=$4} END {print "  " t " tests"}'
 
 echo "clippy"
 cargo clippy --workspace --all-targets --locked -- -D warnings
 
 echo "round-trip: generated patterns must parse back through the analyzer"
 for a in line-width corners; do
-    ./target/debug/printlab sweep "$a" | ./target/debug/printlab features - --flow-ceiling 14 >/dev/null
+    $BIN sweep "$a" | $BIN features - --flow-ceiling 14 >/dev/null
 done
 
 echo "plan: the trace must pick the cheap discriminating test"
-out=$(./target/debug/printlab plan)
+out=$($BIN plan)
 printf '%s\n' "$out" | grep -q 'RunTest { test: "line_width_strip@1"'
 ! printf '%s\n' "$out" | grep -q 'full_part_reprint@1", separ'
+
+echo "orca: the catalog resolves aliases and refuses inventions"
+$BIN orca --key flow | grep -q '"key": "filament_flow_ratio"'
+$BIN orca --key pa | grep -q '"key": "pressure_advance"'
+if $BIN orca --key warp_speed >/dev/null 2>&1; then
+    echo "  FAIL: an invented setting resolved"; exit 1
+fi
+[ "$($BIN orca --json | grep -c '"key"')" -gt 40 ] || { echo "  FAIL: catalog too small"; exit 1; }
+
+echo "evidence: a file digests to kilobytes, not the file"
+ev=$($BIN diagnose --gcode examples/patterns/corner_grid.gcode --no-llm --flow-ceiling 14 2>/dev/null)
+printf '%s' "$ev" | grep -q '"max_observed_mm3_s"'
+printf '%s' "$ev" | grep -q '"worst_layers"'
+printf '%s' "$ev" | grep -q '"state": null'   # no printer, so no printer claims
+bytes=$(printf '%s' "$ev" | wc -c | tr -d ' ')
+[ "$bytes" -lt 8000 ] || { echo "  FAIL: evidence is ${bytes} bytes"; exit 1; }
+echo "  ${bytes} bytes of evidence for a $(wc -c < examples/patterns/corner_grid.gcode | tr -d ' ')-byte program"
+
+echo "serve: the service answers over a real socket"
+export PRINTLAB_PRINTERS="smoke=http://127.0.0.1:1" \
+       PRINTLAB_LLM_BASE_URL="http://127.0.0.1:1/v1" \
+       PRINTLAB_MODEL="smoke-vl" \
+       PRINTLAB_LLM_API_KEY="sk-smoke-secret" \
+       PRINTLAB_BIND="127.0.0.1:${PORT}" \
+       PRINTLAB_RECORD=off
+$BIN serve >/tmp/printlab-smoke.log 2>&1 &
+SERVER=$!
+trap 'kill $SERVER 2>/dev/null || true' EXIT
+for _ in $(seq 1 50); do
+    curl -fsS "http://127.0.0.1:${PORT}/healthz" >/dev/null 2>&1 && break
+    sleep 0.1
+done
+
+$BIN ping "http://127.0.0.1:${PORT}/healthz"
+curl -fsS "http://127.0.0.1:${PORT}/" | grep -q 'id="diagnose"'
+curl -fsS "http://127.0.0.1:${PORT}/app.js" | grep -q 'api/diagnose'
+curl -fsS "http://127.0.0.1:${PORT}/style.css" | grep -q -- '--accent'
+curl -fsS "http://127.0.0.1:${PORT}/api/config" | grep -q '"model":"smoke-vl"'
+curl -fsS "http://127.0.0.1:${PORT}/api/config" | grep -q '"recording":null'
+for route in /api/config /api/doctor; do
+    if curl -fsS "http://127.0.0.1:${PORT}${route}" | grep -q 'sk-smoke-secret'; then
+        echo "  FAIL: ${route} leaked the model api key"; exit 1
+    fi
+done
+
+echo "serve: bad input is refused before a model call"
+code=$(curl -s -o /dev/null -w '%{http_code}' -X POST "http://127.0.0.1:${PORT}/api/diagnose" \
+    -H 'content-type: application/json' -d '{"gcode":"G1 X1 F600","images":[{"name":"x.pdf","data":"JVBERi0xLjQ="}]}')
+[ "$code" = "400" ] || { echo "  FAIL: a PDF as an image -> $code"; exit 1; }
+code=$(curl -s -o /dev/null -w '%{http_code}' -X POST "http://127.0.0.1:${PORT}/api/diagnose" \
+    -H 'content-type: application/json' -d '{"gcode":"G1 X1 F600"}')
+[ "$code" = "502" ] || { echo "  FAIL: an unreachable model should 502, got $code"; exit 1; }
+code=$(curl -s -o /dev/null -w '%{http_code}' -X POST "http://127.0.0.1:${PORT}/api/printers/smoke/start" \
+    -H 'content-type: application/json' -d '{"filename":"benchy.gcode"}')
+[ "$code" = "403" ] || { echo "  FAIL: print-start without opt-in -> $code"; exit 1; }
+code=$(curl -s -o /dev/null -w '%{http_code}' -X POST "http://127.0.0.1:${PORT}/api/diagnose" \
+    -H 'content-type: application/json' -d '{oops')
+[ "$code" = "400" ] || { echo "  FAIL: malformed JSON -> $code"; exit 1; }
+
+echo "docker: the image definition is coherent"
+grep -q 'HEALTHCHECK' Dockerfile
+grep -q 'printlab ping' Dockerfile
+grep -q 'USER printlab' Dockerfile
+grep -q 'include_str' crates/pl-web/src/lib.rs
+if command -v docker >/dev/null 2>&1; then
+    PRINTLAB_LLM_BASE_URL=http://x/v1 PRINTLAB_MODEL=m docker compose config -q \
+        && echo "  docker compose config: valid"
+else
+    echo "  (docker not installed here: Dockerfile/compose checked by grep only)"
+fi
 
 echo "ok"

@@ -355,7 +355,9 @@ impl<'a, R: Reasoner> Controller<'a, R> {
                     Action::Escalate {
                         questions: standing
                             .into_iter()
-                            .map(|h| format!("unresolved after {} tests: {h}", state.tests_run.len()))
+                            .map(|h| {
+                                format!("unresolved after {} tests: {h}", state.tests_run.len())
+                            })
                             .collect(),
                     }
                 } else if standing.is_empty() {
@@ -399,10 +401,7 @@ pub fn competing_faults(hypotheses: &[Hypothesis], metric: &str) -> Vec<Fault> {
         .filter_map(|h| h.predicts(metric).map(|v| (h.fault.clone(), v)))
         .collect();
     ps.iter()
-        .filter(|(f, v)| {
-            ps.iter()
-                .any(|(f2, v2)| f != f2 && (v - v2).abs() > 1e-9)
-        })
+        .filter(|(f, v)| ps.iter().any(|(f2, v2)| f != f2 && (v - v2).abs() > 1e-9))
         .map(|(f, _)| f.clone())
         .collect()
 }
@@ -716,7 +715,12 @@ mod tests {
     fn with_no_separating_test_the_loop_says_so_instead_of_guessing() {
         let c = cfg();
         let r = ScriptedReasoner {
-            hypotheses: vec![vec![hypo("unknown", 0.9, "humidity", &[("dew_point", 1.0)])]],
+            hypotheses: vec![vec![hypo(
+                "unknown",
+                0.9,
+                "humidity",
+                &[("dew_point", 1.0)],
+            )]],
             choices: vec![],
         };
         let ctrl = Controller::new(&c, &r);

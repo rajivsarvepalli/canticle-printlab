@@ -2,8 +2,13 @@
 //!
 //! Every subcommand is a thin wrapper over one crate, so the pieces stay usable
 //! from a Klipper macro or a shell script without going through the controller.
+//! `serve` is the product; the rest are the instruments it is built from, kept
+//! reachable because a bug is usually in one of them, not in the glue.
 
-use pl_gcode::{Extruder, features, flow::FlowCeiling};
+mod diagnose;
+mod serve;
+
+use pl_gcode::{features, flow::FlowCeiling, Extruder};
 use pl_patterns::{Artifact, CornerGrid, LineWidthStrip, Machine};
 use std::io::Read;
 use std::process::ExitCode;
@@ -15,7 +20,38 @@ USAGE
     printlab <command> [args]
 
 COMMANDS
-    features <file.gcode> [--flow-ceiling MM3_S]
+    serve [--config FILE] [--bind HOST:PORT] [--model ID]
+        Run the web service: pick a printer, pick its G-code, drop photos, get
+        the OrcaSlicer settings to change. Config from --config, then
+        $PRINTLAB_CONFIG, then ./config/printlab.json, then the environment
+        (PRINTLAB_PRINTERS, PRINTLAB_LLM_BASE_URL, PRINTLAB_LLM_API_KEY,
+        PRINTLAB_MODEL). Serves on web.bind; no auth — keep it on the LAN.
+
+    ping [URL]
+        GET /healthz and exit nonzero if the service is not answering. This is
+        the Docker health check; it needs no curl in the image. Default URL is
+        http://127.0.0.1:8130/healthz.
+
+    doctor [--config FILE]
+        Ask every printer and the model endpoint whether they are there, and
+        print the resolved configuration. Run this in the container before
+        blaming the diagnosis for a typo'd URL.
+
+    diagnose (--gcode FILE|- | --on-printer PATH --printer NAME)
+             [--image PHOTO]... [--notes TEXT] [--printer NAME]
+             [--flow-ceiling MM3_S] [--json] [--out REPORT.md]
+             [--orca-json CHANGES.json] [--no-llm]
+        One diagnosis from the shell — the same pipeline the page runs.
+        --no-llm stops at the evidence and prints the JSON that would have been
+        sent, which is how you check what the model actually got. --flow-ceiling
+        grades the requested flow when no printer is configured; without either,
+        the digest carries no flow verdict rather than an invented one.
+
+    orca [--json] [--key NAME]
+        Print the OrcaSlicer setting catalog the model is allowed to name. With
+        --key, resolve one name (including the aliases models type) or fail.
+
+    features <file.gcode> [--flow-ceiling MM3_S] [--no-layers]
         Emit the physical quantities of a program as JSON. This is what a model
         should be given, instead of the file. Use --flow-ceiling to get the
         melt-limit verdict; measure yours rather than guessing it. Add
@@ -38,11 +74,12 @@ COMMANDS
     ledger <file.jsonl>
         Summarise recorded experiments and their dose-response curves.
 
-    check <file.gcode>
+    check <file.gcode> [--flow-ceiling MM3_S]
         Nonzero exit if the program exceeds a flow ceiling. For pre-flight hooks.
 
 SEE ALSO
-    docs/DESIGN.md for why it is split this way, docs/LOOP.md for the protocol.
+    docs/DESIGN.md for why it is split this way, docs/SERVICE.md for the web
+    product, docs/LOOP.md for the protocol, docker-compose.yml to run it.
 ";
 
 fn main() -> ExitCode {
@@ -62,6 +99,11 @@ fn main() -> ExitCode {
 
 fn dispatch(command: &str, args: &[String]) -> Result<(), String> {
     match command {
+        "serve" => serve::serve_cmd(args),
+        "ping" => serve::ping_cmd(args),
+        "doctor" => serve::doctor_cmd(args),
+        "diagnose" => diagnose::diagnose_cmd(args),
+        "orca" => diagnose::orca_cmd(args),
         "features" => features_cmd(args),
         "quote" => quote_cmd(args),
         "sweep" => sweep_cmd(args),
@@ -156,7 +198,7 @@ fn sweep_cmd(args: &[String]) -> Result<(), String> {
         other => {
             return Err(format!(
                 "unknown artifact {other:?}; try line-width or corners"
-            ))
+            ));
         }
     };
     eprintln!("{id}: measures {metric} in {regions} regions");
@@ -255,5 +297,31 @@ mod tests {
         ];
         assert_eq!(flag(&args, "--flow-ceiling").as_deref(), Some("12"));
         assert_eq!(flag(&args, "--missing"), None);
+    }
+
+    #[test]
+    fn the_new_commands_are_wired_into_dispatch() {
+        // A path that cannot exist, so no test can start a server or reach a
+        // network: the commands must fail on the missing file, not on routing.
+        for cmd in ["serve", "doctor", "diagnose"] {
+            let err = dispatch(
+                cmd,
+                &["--config".into(), "/nonexistent/printlab.json".into()],
+            )
+            .expect_err("a missing config is an error, not a silent success");
+            assert!(
+                !err.contains("unknown command"),
+                "{cmd} is not dispatched: {err}"
+            );
+            assert!(err.contains("nonexistent"), "{cmd}: {err}");
+        }
+    }
+
+    #[test]
+    fn orca_resolves_the_names_a_model_would_type() {
+        assert!(dispatch("orca", &["--key".into(), "flow".into()]).is_ok());
+        assert!(dispatch("orca", &["--key".into(), "made_up_knob".into()]).is_err());
+        assert!(dispatch("orca", &["--json".into()]).is_ok());
+        assert!(dispatch("orca", &[]).is_ok());
     }
 }

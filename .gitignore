@@ -3,3 +3,8 @@
 *.gcode
 !examples/patterns/*.gcode
 .DS_Store
+
+# Secrets and local overrides. .env.example is the template; .env is yours.
+.env
+.env.local
+config/printlab.json
