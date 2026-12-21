@@ -301,6 +301,8 @@ pub struct Health {
     pub klippy_state: String,
     /// Components Moonraker failed to load, when any.
     pub failed_components: Vec<String>,
+    /// Klipper's own words when it is not ready, from `/printer/info`.
+    pub state_message: Option<String>,
     /// Human-readable problem, `None` when healthy.
     pub problem: Option<String>,
 }
@@ -321,6 +323,13 @@ impl Health {
 }
 
 /// One probe's worth of printer state, for the sidebar and the diagnose footer.
+///
+/// `/server/info` is where `klippy_state` and `failed_components` live, on
+/// Moonraker and on its forks. `/printer/info` is a *different* shape — it
+/// reports `state`, not `klippy_state` — and asking one for the other's field
+/// name is how a perfectly healthy printer gets reported as "klipper is
+/// unknown". The second endpoint is only fetched when something is wrong, since
+/// its `state_message` is the reason, and the reason is the useful part.
 pub async fn health<M: Moonraker>(m: &M, printer: &Printer) -> Health {
     let base = Health {
         name: printer.name.clone(),
@@ -328,9 +337,10 @@ pub async fn health<M: Moonraker>(m: &M, printer: &Printer) -> Health {
         moonraker: false,
         klippy_state: "unknown".into(),
         failed_components: Vec::new(),
+        state_message: None,
         problem: None,
     };
-    match m.get_json(printer, "/printer/info").await {
+    match m.get_json(printer, "/server/info").await {
         Ok(v) => {
             let result = v.get("result").cloned().unwrap_or(Value::Null);
             let state = result
@@ -338,6 +348,11 @@ pub async fn health<M: Moonraker>(m: &M, printer: &Printer) -> Health {
                 .and_then(Value::as_str)
                 .unwrap_or("unknown")
                 .to_string();
+            // Absent means old enough not to report it, which is not "disconnected".
+            let connected = result
+                .get("klippy_connected")
+                .and_then(Value::as_bool)
+                .unwrap_or(true);
             let failed: Vec<String> = result
                 .get("failed_components")
                 .and_then(Value::as_array)
@@ -348,19 +363,36 @@ pub async fn health<M: Moonraker>(m: &M, printer: &Printer) -> Health {
                         .collect()
                 })
                 .unwrap_or_default();
-            let problem = match state.as_str() {
-                "ready" if failed.is_empty() => None,
-                "ready" => Some(format!(
+            let mut problem = match (connected, state.as_str()) {
+                (false, _) => Some("moonraker is up but klipper is not connected".to_string()),
+                (true, "ready") if failed.is_empty() => None,
+                (true, "ready") => Some(format!(
                     "{} component(s) failed: {}",
                     failed.len(),
                     failed.join(", ")
                 )),
-                other => Some(format!("klipper is {other}")),
+                (_, other) => Some(format!("klipper is {other}")),
             };
+            let mut state_message = None;
+            if problem.is_some() {
+                if let Ok(info) = m.get_json(printer, "/printer/info").await {
+                    if let Some(msg) = info
+                        .get("result")
+                        .and_then(|r| r.get("state_message"))
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                    {
+                        state_message = Some(msg.to_string());
+                        problem = Some(format!("{} — {}", problem.unwrap_or_default(), msg));
+                    }
+                }
+            }
             Health {
                 moonraker: true,
                 klippy_state: state,
                 failed_components: failed,
+                state_message,
                 problem,
                 ..base
             }
@@ -378,6 +410,9 @@ pub async fn health<M: Moonraker>(m: &M, printer: &Printer) -> Health {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct GcodeFile {
     /// Path relative to `gcodes/`, e.g. `tests/line_width_strip.gcode`.
+    ///
+    /// `path` is the same field under Kalico, whose file listing renamed it.
+    #[serde(alias = "path")]
     pub filename: String,
     /// Unix seconds of last modification.
     #[serde(default)]
@@ -406,9 +441,29 @@ pub struct GcodeFile {
     /// Part height, mm.
     #[serde(default)]
     pub object_height: f64,
-    /// Nozzle diameters the file was sliced for.
-    #[serde(default)]
+    /// Nozzle diameters the file was sliced for. The file list sends an array;
+    /// job metadata and `/server/files/metadata` send a bare number.
+    #[serde(default, deserialize_with = "de_one_or_many")]
     pub nozzle_diameter: Vec<f64>,
+}
+
+/// Accept `0.4` or `[0.4, 0.6]` for the same field, because forks disagree.
+fn de_one_or_many<'de, D>(d: D) -> Result<Vec<f64>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum Shape {
+        One(f64),
+        Many(Vec<f64>),
+        Other,
+    }
+    Ok(match Shape::deserialize(d) {
+        Ok(Shape::One(v)) => vec![v],
+        Ok(Shape::Many(v)) => v,
+        _ => Vec::new(),
+    })
 }
 
 impl GcodeFile {
@@ -439,54 +494,48 @@ pub const MAX_FILES: usize = 300;
 /// first. Directory failures are swallowed: a subdir with a permissions problem
 /// must not hide the files that are readable.
 pub async fn list_gcodes<M: Moonraker>(m: &M, printer: &Printer) -> Vec<GcodeFile> {
-    let mut out = Vec::new();
-    let root = printer.gcodes_root.trim_matches('/');
-    let start = if root.is_empty() {
-        "/server/files/gcodes".to_string()
-    } else {
-        format!("/server/files/gcodes/{}", encode_path(root))
-    };
+    let mut out: Vec<GcodeFile> = Vec::new();
+    let mut seen: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
     // A breadth-first worklist rather than recursion: an `async fn` that awaits
     // itself has no finite layout, and a queue also gives one obvious place to
     // stop. A printer used as a photo archive has thousands of directories.
     let mut queue: std::collections::VecDeque<(String, usize)> = std::collections::VecDeque::new();
-    queue.push_back((start, 0));
+    queue.push_back((String::new(), 0usize));
     let mut listed_dirs = 0usize;
-    while let Some((path, depth)) = queue.pop_front() {
+    while let Some((dir, depth)) = queue.pop_front() {
         if depth > MAX_DEPTH || out.len() >= MAX_FILES {
             continue;
         }
-        let Ok(envelope) = m.get_json(printer, &path).await else {
-            continue;
-        };
-        let Some(result) = envelope.get("result") else {
-            continue;
-        };
-        if let Some(files) = result.get("files").and_then(Value::as_array) {
-            for f in files {
-                // Some versions report directories among the files, and a
-                // directory has no size to analyze.
-                if f.get("type").and_then(Value::as_str) == Some("dir") {
-                    continue;
-                }
-                if let Ok(g) = serde_json::from_value::<GcodeFile>(f.clone()) {
-                    if out.len() < MAX_FILES {
-                        out.push(g);
-                    }
-                }
+        let (files, dirs) = list_dir(m, printer, &dir).await;
+        for mut f in files {
+            if out.len() >= MAX_FILES {
+                break;
+            }
+            // A nested listing gives names relative to its own directory, and a
+            // download needs the path from `gcodes/`. The flat form already
+            // includes the prefix, so only add what is missing.
+            if !dir.is_empty() && !f.filename.starts_with(&format!("{dir}/")) {
+                f.filename = format!("{dir}/{}", f.filename);
+            }
+            // The flat fallback can repeat a file the directory endpoint already
+            // gave, and a duplicate in a picker reads like two prints.
+            if seen.insert(f.filename.clone()) {
+                out.push(f);
             }
         }
-        if let Some(dirs) = result.get("dirs").and_then(Value::as_array) {
-            for d in dirs {
-                let Some(name) = d.get("dirname").and_then(Value::as_str) else {
-                    continue;
-                };
-                if listed_dirs >= 40 {
-                    break;
-                }
-                listed_dirs += 1;
-                queue.push_back((format!("{path}/{name}"), depth + 1));
+        for name in dirs {
+            if listed_dirs >= 40 {
+                break;
             }
+            listed_dirs += 1;
+            queue.push_back((
+                if dir.is_empty() {
+                    name
+                } else {
+                    format!("{dir}/{name}")
+                },
+                depth + 1,
+            ));
         }
     }
     out.retain(GcodeFile::is_gcode);
@@ -497,6 +546,87 @@ pub async fn list_gcodes<M: Moonraker>(m: &M, printer: &Printer) -> Vec<GcodeFil
     });
     out.truncate(MAX_FILES);
     out
+}
+
+/// One directory, from whichever endpoint this server actually serves.
+///
+/// Three shapes are in the wild and they disagree about more than the URL:
+/// `server.files.directory` (Moonraker ≥ 0.8 and Kalico) nests `files` and `dirs`
+/// under `result`; the legacy `/server/files/gcodes` returns a bare array and is
+/// gone entirely on Kalico; `/server/files/list` also returns an array but calls
+/// the field `path`. Trying them in order costs an old server one extra request,
+/// costs a new one none, and beats maintaining a version matrix.
+async fn list_dir<M: Moonraker>(
+    m: &M,
+    printer: &Printer,
+    dir: &str,
+) -> (Vec<GcodeFile>, Vec<String>) {
+    let root = printer.gcodes_root.trim_matches('/');
+    let rel = match (root.is_empty(), dir.is_empty()) {
+        (true, _) => dir.to_string(),
+        (false, true) => root.to_string(),
+        (false, false) => format!("{root}/{dir}"),
+    };
+    let encoded = encode_path(&rel);
+    let mut paths = vec![format!("/server/files/directory?root=gcodes&dir={encoded}")];
+    if rel.is_empty() {
+        paths.push("/server/files/gcodes".into());
+        paths.push("/server/files/list?root=gcodes".into());
+    } else {
+        paths.push(format!("/server/files/gcodes/{encoded}"));
+        paths.push(format!("/server/files/list?root=gcodes&sub_path={encoded}"));
+    }
+    for path in paths {
+        let Ok(envelope) = m.get_json(printer, &path).await else {
+            continue;
+        };
+        let Some(result) = envelope.get("result") else {
+            continue;
+        };
+        // Bare array: the legacy root listing, and Kalico's flat one.
+        if let Some(arr) = result.as_array() {
+            let files = arr
+                .iter()
+                .filter_map(|f| serde_json::from_value::<GcodeFile>(f.clone()).ok())
+                .filter(GcodeFile::is_gcode)
+                .collect::<Vec<_>>();
+            if !files.is_empty() {
+                return (files, Vec::new());
+            }
+            continue;
+        }
+        let files = result
+            .get("files")
+            .and_then(Value::as_array)
+            .map(|items| {
+                items
+                    .iter()
+                    // Some versions list directories among the files, and a
+                    // directory has no size to analyze.
+                    .filter(|f| f.get("type").and_then(Value::as_str) != Some("dir"))
+                    .filter_map(|f| serde_json::from_value::<GcodeFile>(f.clone()).ok())
+                    .filter(GcodeFile::is_gcode)
+                    .collect::<Vec<_>>()
+            })
+            .unwrap_or_default();
+        let dirs = result
+            .get("dirs")
+            .and_then(Value::as_array)
+            .map(|items| {
+                items
+                    .iter()
+                    .filter_map(|d| d.get("dirname").and_then(Value::as_str))
+                    // `.thumbs` is a directory of PNGs, not a place with prints.
+                    .filter(|d| !d.starts_with('.'))
+                    .map(str::to_string)
+                    .collect::<Vec<_>>()
+            })
+            .unwrap_or_default();
+        if !files.is_empty() || !dirs.is_empty() {
+            return (files, dirs);
+        }
+    }
+    (Vec::new(), Vec::new())
 }
 
 /// Download a file's text, capped. Returns the program, not its features —
@@ -764,8 +894,10 @@ pub struct PrintJob {
     /// Including pauses and heat-up, seconds.
     #[serde(default)]
     pub total_duration: f64,
-    /// Filament advanced, mm.
-    #[serde(default)]
+    /// Filament advanced, mm. The wire name is `filament_used` on every server
+    /// in the field; a struct that invents its own name reads zero, and a report
+    /// that says "used 0 mm" is worse than one that says nothing.
+    #[serde(default, alias = "filament_used")]
     pub filament_mm: f64,
     /// Layer height from the file's metadata, mm.
     #[serde(default)]
@@ -805,10 +937,13 @@ impl PrintJob {
 /// A page of job history.
 #[derive(Debug, Clone, Serialize)]
 pub struct HistoryPage {
-    /// Jobs the printer has recorded, for "load more".
+    /// Jobs the printer has recorded, for "load more". `0` when the server only
+    /// counts the page it sent (Kalico), which is why `has_more` exists.
     pub total: usize,
     /// How many this call skipped, echoed back as the client's cursor.
     pub offset: usize,
+    /// Whether asking for another page is worth the round trip.
+    pub has_more: bool,
     /// Newest first.
     pub jobs: Vec<PrintJob>,
 }
@@ -825,6 +960,12 @@ fn job_message(job: &Value) -> Option<String> {
 ///
 /// Ordered by `start_time`, not `status`, because the question is "what did I
 /// print last".
+///
+/// Moonraker answers `/server/history/jobs` and paginates with `offset`; Kalico
+/// (a fork with the same plugin) 404s that path, answers `/server/history/list`,
+/// paginates with `start`, and ignores `offset` — so a naive port silently shows
+/// the same five jobs forever. Both are tried, and `has_more` is computed from
+/// what the server actually reported rather than assumed.
 pub async fn history<M: Moonraker>(
     m: &M,
     printer: &Printer,
@@ -832,13 +973,43 @@ pub async fn history<M: Moonraker>(
     offset: usize,
 ) -> Result<HistoryPage, Error> {
     let limit = limit.clamp(1, 50);
-    let path = format!(
-        "/server/history/jobs?limit={limit}&offset={offset}&order_by=start_time&order_dir=desc"
-    );
-    let envelope = m.get_json(printer, &path).await?;
-    let result = envelope.get("result").cloned().unwrap_or(Value::Null);
-    let total = result.get("count").and_then(Value::as_u64).unwrap_or(0) as usize;
-    let jobs = result
+    let attempts = [
+        format!(
+            "/server/history/jobs?limit={limit}&offset={offset}&order_by=start_time&order_dir=desc"
+        ),
+        format!("/server/history/list?limit={limit}&start={offset}"),
+    ];
+    let mut last: Option<Error> = None;
+    for path in attempts {
+        match m.get_json(printer, &path).await {
+            Ok(envelope) => return Ok(parse_history(envelope, limit, offset)),
+            // Keep the *first* failure: it is `/server/history/jobs`, the
+            // documented one, and "that printer has no history endpoint" is more
+            // usefully said about the URL in the docs than about a fallback.
+            Err(e) => {
+                if last.is_none() {
+                    last = Some(e);
+                }
+            }
+        }
+    }
+    // Neither answered: the caller gets the first failure, which is the endpoint
+    // the docs name, and the UI says "no history available" and offers files.
+    Err(last.unwrap_or_else(|| Error::Rpc {
+        printer: printer.name.clone(),
+        code: -32000,
+        message: "no history endpoint answered".into(),
+    }))
+}
+
+/// Both history shapes: `{"jobs":…, "count":…}` at the top level, or the same
+/// under `result`.
+fn parse_history(envelope: Value, limit: usize, offset: usize) -> HistoryPage {
+    let src = envelope
+        .get("result")
+        .filter(|r| r.get("jobs").is_some())
+        .unwrap_or(&envelope);
+    let jobs: Vec<PrintJob> = src
         .get("jobs")
         .and_then(Value::as_array)
         .map(|items| {
@@ -867,11 +1038,22 @@ pub async fn history<M: Moonraker>(
                 .collect()
         })
         .unwrap_or_default();
-    Ok(HistoryPage {
-        total,
+    // Moonraker's `count` is the size of the archive; Kalico's is the size of
+    // the page. A count no larger than what was handed over proves nothing, so
+    // it is dropped rather than shown as "5 of 5 recorded".
+    let total = src
+        .get("count")
+        .and_then(Value::as_u64)
+        .map(|c| c as usize)
+        .filter(|c| *c > jobs.len());
+    let has_more =
+        total.is_some_and(|t| offset + jobs.len() < t) || (total.is_none() && jobs.len() == limit);
+    HistoryPage {
+        total: total.unwrap_or(0),
         offset,
+        has_more,
         jobs,
-    })
+    }
 }
 
 /// Recent jobs whose filename contains `needle`, case-insensitively.
@@ -904,7 +1086,7 @@ pub async fn search_history<M: Moonraker>(
                 .cloned(),
         );
         offset += 50;
-        if offset >= page.total {
+        if !page.has_more {
             break;
         }
     }
@@ -1145,6 +1327,7 @@ mod tests {
             moonraker: true,
             klippy_state: "shutdown".into(),
             failed_components: vec![],
+            state_message: Some("Move out of range".into()),
             problem: None,
         };
         assert!(!base.ok());
@@ -1175,7 +1358,10 @@ mod tests {
         .expect("moonraker's own shape must parse");
         assert_eq!(job.status, "error");
         assert_eq!(job.when(), 10.0, "no end time falls back to start");
-        assert_eq!(job.filament_mm, 0.0, "filament_used is a different key");
+        assert_eq!(
+            job.filament_mm, 214.0,
+            "the wire name is filament_used; asserting it stayed zero here is how a\n             report that says 'used 0 mm' shipped for a whole release"
+        );
         assert!(job.analysable());
         assert_eq!(
             job_message(&json!({"message": "Move out of range"})).as_deref(),
@@ -1208,4 +1394,371 @@ mod tests {
 
     // The network half is exercised through the stub in pl-web's and
     // pl-diagnose's tests, where a whole request pipeline can be asserted on.
+
+    // --- the wire, as forks actually answer it -------------------------------
+    //
+    // These fakes answer one path each and 404 every other path. That is the
+    // whole point: every endpoint bug this crate has had — `klippy_state` read
+    // from `/printer/info` (which has no such field), `/server/files/gcodes`
+    // (gone on Kalico), `offset=` (ignored there) — passed a fake that answered
+    // any path with the same forgiving body.
+
+    #[derive(Clone)]
+    struct Fork {
+        routes: Vec<(String, Value)>,
+        called: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
+    }
+
+    impl Fork {
+        fn new(routes: &[(&str, Value)]) -> Self {
+            let mut routes: Vec<(String, Value)> = routes
+                .iter()
+                .map(|(p, b)| (p.to_string(), b.clone()))
+                .collect();
+            // Longest prefix wins, so a test can register `/server/files/directory`
+            // and also the `?dir=tests` variant without the general one swallowing
+            // the specific one — which is how a router behaves, and how this fake
+            // has to or it lies about the recursion.
+            routes.sort_by_key(|(p, _)| std::cmp::Reverse(p.len()));
+            Self {
+                routes,
+                called: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
+            }
+        }
+
+        fn paths(&self) -> Vec<String> {
+            self.called
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .clone()
+        }
+
+        fn answer(&self, path: &str) -> Result<Value, Error> {
+            self.called
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .push(path.to_string());
+            self.routes
+                .iter()
+                .find(|(p, _)| path.starts_with(p.as_str()))
+                .map(|(_, b)| b.clone())
+                .ok_or_else(|| Error::Status {
+                    printer: "voron".into(),
+                    status: 404,
+                    path: path.to_string(),
+                    body: "Not Found".into(),
+                })
+        }
+    }
+
+    impl Moonraker for Fork {
+        async fn get_json(&self, _p: &Printer, path: &str) -> Result<Value, Error> {
+            self.answer(path)
+        }
+
+        async fn post_json(&self, _p: &Printer, path: &str, _body: &Value) -> Result<Value, Error> {
+            self.answer(path)
+        }
+
+        async fn get_bytes(&self, _p: &Printer, path: &str, _max: usize) -> Result<Vec<u8>, Error> {
+            Err(Error::Status {
+                printer: "voron".into(),
+                status: 404,
+                path: path.to_string(),
+                body: "Not Found".into(),
+            })
+        }
+    }
+
+    fn klippy(state: &str, connected: bool, failed: &[&str]) -> Value {
+        json!({"result": {
+            "klippy_connected": connected,
+            "klippy_state": state,
+            "failed_components": failed,
+            "moonraker_version": "v0.11.0"
+        }})
+    }
+
+    fn printer_info(state: &str, message: &str) -> Value {
+        json!({"result": {
+            "app": "Klipper", "hostname": "trident",
+            "state": state, "state_message": message
+        }})
+    }
+
+    #[tokio::test]
+    async fn health_reads_klippy_state_from_the_endpoint_that_has_it() {
+        let fork = Fork::new(&[
+            ("/server/info", klippy("ready", true, &[])),
+            ("/printer/info", printer_info("ready", "Printer is ready")),
+        ]);
+        let h = health(&fork, &printer()).await;
+        assert!(h.ok(), "{h:?}");
+        assert_eq!(h.klippy_state, "ready");
+        assert!(
+            fork.paths().iter().any(|p| p == "/server/info"),
+            "{:?}",
+            fork.paths()
+        );
+        // The happy path is one request. `/printer/info` only matters when there
+        // is something to explain.
+        assert!(
+            !fork.paths().iter().any(|p| p.starts_with("/printer/info")),
+            "healthy printers should not cost two round trips: {:?}",
+            fork.paths()
+        );
+    }
+
+    #[tokio::test]
+    async fn a_state_from_the_wrong_endpoint_is_not_health() {
+        // `/printer/info` answers `state`, never `klippy_state`. If the URL and
+        // the field name are ever swapped again this fails instead of printing
+        // "klipper is unknown" about a printer that is fine.
+        let fork = Fork::new(&[("/printer/info", printer_info("ready", "Printer is ready"))]);
+        let h = health(&fork, &printer()).await;
+        assert!(!h.moonraker, "nothing answered at /server/info");
+        assert!(!h.ok());
+    }
+
+    #[tokio::test]
+    async fn a_dead_klipper_is_quoted_verbatim() {
+        let fork = Fork::new(&[
+            ("/server/info", klippy("shutdown", true, &[])),
+            (
+                "/printer/info",
+                printer_info("shutdown", "Move out of range"),
+            ),
+        ]);
+        let h = health(&fork, &printer()).await;
+        assert!(!h.ok());
+        assert_eq!(h.state_message.as_deref(), Some("Move out of range"));
+        assert!(
+            h.problem.unwrap_or_default().contains("Move out of range"),
+            "the reason belongs in the summary the UI shows"
+        );
+    }
+
+    #[tokio::test]
+    async fn moonraker_up_with_klipper_gone_is_not_ready() {
+        let fork = Fork::new(&[("/server/info", klippy("ready", false, &[]))]);
+        let h = health(&fork, &printer()).await;
+        assert!(h.moonraker, "the server is up");
+        assert!(!h.ok(), "but klipper is not connected");
+        assert!(h.problem.unwrap_or_default().contains("not connected"));
+    }
+
+    #[tokio::test]
+    async fn failed_components_are_a_problem_even_when_klipper_is_ready() {
+        let fork = Fork::new(&[(
+            "/server/info",
+            klippy("ready", true, &["camera", "spoolman"]),
+        )]);
+        let h = health(&fork, &printer()).await;
+        assert!(!h.ok());
+        assert!(h.problem.unwrap_or_default().contains("spoolman"));
+    }
+
+    #[tokio::test]
+    async fn the_file_listing_uses_the_directory_endpoint_and_keeps_the_prefix() {
+        let fork = Fork::new(&[
+            (
+                "/server/files/directory",
+                json!({"result": {
+                    "dirs": [{"dirname": "tests"}, {"dirname": ".thumbs"}],
+                    "files": [
+                        {"filename": "a.gcode", "size": 2048, "modified": 2.0},
+                        {"filename": "timelapse.mp4", "size": 9, "modified": 3.0}
+                    ]
+                }}),
+            ),
+            (
+                "/server/files/directory?root=gcodes&dir=tests",
+                json!({"result": {"dirs": [], "files": [
+                    {"filename": "b.gcode", "size": 1024, "modified": 1.0}
+                ]}}),
+            ),
+        ]);
+        let files = list_gcodes(&fork, &printer()).await;
+        let names: Vec<&str> = files.iter().map(|f| f.filename.as_str()).collect();
+        // Newest first across directories, videos dropped, hidden folders never
+        // asked for, and a nested file named by its path from `gcodes/` — because
+        // that is what the download endpoint needs.
+        assert_eq!(names, vec!["a.gcode", "tests/b.gcode"], "{names:?}");
+        assert!(
+            !fork.paths().iter().any(|p| p.contains(".thumbs")),
+            "{:?}",
+            fork.paths()
+        );
+    }
+
+    #[tokio::test]
+    async fn a_flat_list_is_read_even_though_the_fork_renamed_the_field() {
+        // Kalico: no `directory` endpoint answer, `path` instead of `filename`,
+        // and no parsed metadata at all.
+        let fork = Fork::new(&[(
+            "/server/files/list",
+            json!({"result": [
+                {"path": "00_clamp.gcode", "size": 12975053, "modified": 1708984497.27},
+                {"path": "big_print.gcode", "size": 31323088, "modified": 1749253796.81}
+            ]}),
+        )]);
+        let files = list_gcodes(&fork, &printer()).await;
+        assert_eq!(
+            files
+                .iter()
+                .map(|f| f.filename.as_str())
+                .collect::<Vec<_>>(),
+            vec!["big_print.gcode", "00_clamp.gcode"]
+        );
+        assert_eq!(files[0].size, 31323088);
+        assert!(
+            files[0].slicer.is_none(),
+            "this shape has no metadata, so none is invented"
+        );
+    }
+
+    #[tokio::test]
+    async fn the_legacy_root_array_still_lists() {
+        let fork = Fork::new(&[(
+            "/server/files/gcodes",
+            json!({"result": [
+                {"filename": "old.gcode", "size": 10, "modified": 5.0, "nozzle_diameter": 0.4}
+            ]}),
+        )]);
+        let files = list_gcodes(&fork, &printer()).await;
+        assert_eq!(files.len(), 1);
+        assert_eq!(
+            files[0].nozzle_diameter,
+            vec![0.4],
+            "a bare number where an array is declared"
+        );
+    }
+
+    fn job(id: &str, name: &str, started: f64, used: f64) -> Value {
+        json!({
+            "job_id": id,
+            "filename": name,
+            "status": "completed",
+            "exists": true,
+            "start_time": started,
+            "end_time": started + 600.0,
+            "print_duration": 540.0,
+            "total_duration": 600.0,
+            "filament_used": used,
+            "metadata": {"layer_count": 120.0, "layer_height": 0.2, "nozzle_diameter": 0.4}
+        })
+    }
+
+    #[tokio::test]
+    async fn moonraker_history_reports_the_size_of_the_archive() {
+        let fork = Fork::new(&[(
+            "/server/history/jobs",
+            json!({"result": {"count": 41, "jobs": [job("1", "a.gcode", 10.0, 214.0), job("2", "b.gcode", 9.0, 80.0)]}}),
+        )]);
+        let page = history(&fork, &printer(), 2, 0).await.unwrap();
+        assert_eq!(page.jobs.len(), 2);
+        assert_eq!(page.total, 41);
+        assert!(page.has_more);
+        assert_eq!(
+            page.jobs[0].filament_mm, 214.0,
+            "the wire name is filament_used"
+        );
+        assert_eq!(page.jobs[0].layer_count, 120.0, "nested under metadata");
+        assert!(
+            fork.paths()
+                .iter()
+                .any(|p| p.contains("order_by=start_time")),
+            "{:?}",
+            fork.paths()
+        );
+    }
+
+    #[tokio::test]
+    async fn kalico_history_is_found_at_the_other_url_and_pages_with_start() {
+        let fork = Fork::new(&[(
+            "/server/history/list",
+            json!({"result": {"count": 2, "jobs": [job("3", "c.gcode", 8.0, 10.0), job("4", "d.gcode", 7.0, 20.0)]}}),
+        )]);
+        let page = history(&fork, &printer(), 2, 0).await.unwrap();
+        assert_eq!(page.jobs.len(), 2);
+        assert_eq!(
+            page.total, 0,
+            "a count equal to the page is the page, not the archive"
+        );
+        assert!(page.has_more, "a full page means ask again");
+        assert!(
+            fork.paths().iter().any(|p| p.contains("start=0")),
+            "{:?}",
+            fork.paths()
+        );
+        let second = history(&fork, &printer(), 2, 2).await.unwrap();
+        assert_eq!(second.offset, 2);
+        assert!(
+            fork.paths().iter().any(|p| p.contains("start=2")),
+            "offset must become start=, or load more repeats the same five prints: {:?}",
+            fork.paths()
+        );
+    }
+
+    #[tokio::test]
+    async fn a_short_page_ends_the_history_without_asking_again() {
+        let fork = Fork::new(&[(
+            "/server/history/list",
+            json!({"result": {"count": 1, "jobs": [job("5", "e.gcode", 6.0, 1.0)]}}),
+        )]);
+        let page = history(&fork, &printer(), 2, 0).await.unwrap();
+        assert!(!page.has_more);
+    }
+
+    #[tokio::test]
+    async fn a_printer_with_no_history_names_the_documented_endpoint() {
+        let fork = Fork::new(&[]);
+        let err = history(&fork, &printer(), 5, 0)
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("/server/history/jobs"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn searching_pages_until_the_server_stops_returning() {
+        // Kalico never reports a total, so the search loop has to page on page
+        // fullness and stop on a short page rather than on `offset >= total`,
+        // which is true after the first call when count==limit.
+        let jobs: Vec<Value> = (0..50)
+            .map(|i| {
+                job(
+                    &format!("{i:04}"),
+                    &format!("print-{i}.gcode"),
+                    100.0 - i as f64,
+                    5.0,
+                )
+            })
+            .collect();
+        let fork = Fork::new(&[
+            (
+                "/server/history/list?limit=50&start=50",
+                json!({"result": {"count": 0, "jobs": []}}),
+            ),
+            (
+                "/server/history/list",
+                json!({"result": {"count": 50, "jobs": jobs}}),
+            ),
+        ]);
+        let found = search_history(&fork, &printer(), "print-49", 200)
+            .await
+            .unwrap();
+        assert_eq!(
+            found.len(),
+            1,
+            "{:?}",
+            found.iter().map(|j| &j.filename).collect::<Vec<_>>()
+        );
+        assert_eq!(found[0].filename, "print-49.gcode");
+        assert!(
+            fork.paths().iter().any(|p| p.contains("start=50")),
+            "the search must page: {:?}",
+            fork.paths()
+        );
+    }
 }

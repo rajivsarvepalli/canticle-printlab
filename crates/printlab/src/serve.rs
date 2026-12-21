@@ -225,6 +225,7 @@ pub fn doctor_cmd(args: &[String]) -> Result<(), String> {
                     moonraker: false,
                     klippy_state: "unknown".into(),
                     failed_components: vec![],
+                    state_message: None,
                     problem: Some(e.to_string()),
                 });
             let mark = if h.ok() { "ok  " } else { "FAIL" };

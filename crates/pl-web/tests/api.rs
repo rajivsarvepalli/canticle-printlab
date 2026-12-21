@@ -188,6 +188,7 @@ impl Backend for Fake {
             moonraker: true,
             klippy_state: "ready".into(),
             failed_components: vec![],
+            state_message: None,
             problem: None,
         })
     }
@@ -201,6 +202,7 @@ impl Backend for Fake {
                 moonraker: true,
                 klippy_state: "ready".into(),
                 failed_components: vec![],
+                state_message: None,
                 problem: None,
             },
             Health {
@@ -209,6 +211,7 @@ impl Backend for Fake {
                 moonraker: false,
                 klippy_state: "unknown".into(),
                 failed_components: vec![],
+                state_message: None,
                 problem: Some("printer mini is not reachable at http://10.0.0.6:7125".into()),
             },
         ]

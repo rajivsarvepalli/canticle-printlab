@@ -34,8 +34,8 @@ container restart. See [§4a](#4a-configuring-it-from-the-browser).
 ```
   browser                    printlab                     model server
   --------                   --------                     ------------
-  pick printer  ────────▶  Moonraker /server/history/jobs        (which print?)
-  pick print    ────────▶  Moonraker /server/files/gcodes/<file>   (download)
+  pick printer  ────────▶  /server/info + job history           (which print?)
+  pick print    ────────▶  /server/files/.../<file>                (download)
   photos        ────────▶  Moonraker /printer/objects/query        (real config)
   notes         ────────▶  pl-gcode: features + volumetric flow
                            pl-orca:  the setting catalog     ────▶  POST /v1/responses
@@ -142,6 +142,29 @@ answers, per printer, whether Moonraker is there and whether Klipper is `ready`;
 whether the model endpoint lists the model id you configured; and how big the
 prompt would be. Run it before blaming a diagnosis for a typo'd URL — that is
 what it exists for.
+
+### Dialects: Moonraker, Kalico, and what each answers
+
+The API surface is one upstream's design that forks then diverge from. These are
+the shapes printlab tries, in this order, and what breaks if you assume one:
+
+| Need | Moonraker | Kalico (tested at v0.11.0) |
+|---|---|---|
+| health | `/server/info` → `result.klippy_state`, `klippy_connected`, `failed_components` | same |
+| why klipper is unhappy | `/printer/info` → `result.state_message` | same (`state`, never `klippy_state`) |
+| list G-code | `/server/files/directory?root=gcodes&dir=` → `result.{files,dirs}`; legacy `/server/files/gcodes` → **array** | `directory` answers; `/server/files/gcodes` **404s**; `/server/files/list` → array of `path`, no metadata |
+| file metadata | in the listing | only `/server/files/metadata?filename=`, where `nozzle_diameter` is a **number**, not an array |
+| download | `/server/files/gcodes/<file>` | same |
+| history | `/server/history/jobs?limit&offset` → `count` = archive size | `/server/history/list?limit&start` — `offset` is **ignored**, `count` = page size |
+
+So the client tries the modern path, falls back to the legacy one, accepts
+`filename` or `path`, accepts a scalar or an array for nozzle diameters, and
+computes `has_more` from whether the server actually reported a total. The fake
+servers in `pl-printers` answer one path each and 404 everything else, because a
+fake that answers any path with the same forgiving body is how a wrong URL ships
+green: a healthy printer was reported as "klipper is unknown" for as long as the
+tests had existed, `filament_used` read as 0 mm in every report, and the print
+picker silently 404'd on the fork.
 
 ### 4a. Configuring it from the browser
 

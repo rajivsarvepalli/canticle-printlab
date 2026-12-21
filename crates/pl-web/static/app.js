@@ -22,6 +22,7 @@ const state = {
   health: {},
   prints: [],
   printsTotal: 0,
+  printsHasMore: false,
   printsOffset: 0,
   printsQuery: "",
   printsSearched: null,
@@ -247,14 +248,19 @@ async function loadHistory({ append = false, query = null } = {}) {
   try {
     const body = await api(`/api/printers/${encodeURIComponent(state.printer)}/history?${params}`);
     state.printsQuery = q;
-    state.printsTotal = body.total ?? body.jobs.length;
+    state.printsTotal = body.total ?? 0;
     state.printsSearched = body.searched ?? null;
+    // The server decides whether another page is worth asking for: Moonraker
+    // reports the size of the archive, Kalico only the size of the page, and a
+    // "load more" that re-sends the same five jobs is worse than no button.
+    state.printsHasMore = Boolean(body.has_more);
     state.prints = append ? state.prints.concat(body.jobs) : body.jobs;
     drawPrints();
   } catch (e) {
     list.replaceChildren(el("li", "empty", `no history available: ${e.message}`));
     state.prints = [];
     state.printsTotal = 0;
+    state.printsHasMore = false;
   }
 }
 
@@ -296,13 +302,12 @@ function drawPrints() {
     });
     list.appendChild(li);
   }
-  const more = state.printsQuery
-    ? false
-    : state.prints.length < Math.min(state.printsTotal, 100);
-  $("more").hidden = !more;
+  $("more").hidden = !state.printsHasMore;
   $("history-note").textContent = state.printsQuery
     ? `${state.prints.length} of ${state.printsTotal} matches (searched the last ${state.printsSearched || 200} jobs)`
-    : `${state.prints.length} of ${state.printsTotal} recorded`;
+    : state.printsTotal > state.prints.length
+      ? `${state.prints.length} of ${state.printsTotal} recorded`
+      : `${state.prints.length} most recent`;
 }
 
 function pickPrint(job) {

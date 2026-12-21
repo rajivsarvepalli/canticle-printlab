@@ -321,11 +321,14 @@ impl Backend for Live {
             let jobs =
                 pl_printers::search_history(&snap.moonraker, printer, &q, HISTORY_SEARCH_MAX)
                     .await?;
+            let shown = jobs.len().min(limit);
             return Ok(json!({
                 "printer": name,
                 "query": q,
                 "total": jobs.len(),
                 "offset": 0,
+                // A search that found more than it showed is worth a "load more".
+                "has_more": jobs.len() > shown,
                 "jobs": jobs.into_iter().take(limit).collect::<Vec<_>>(),
                 "searched": HISTORY_SEARCH_MAX,
             }));
@@ -335,6 +338,7 @@ impl Backend for Live {
             "printer": name,
             "total": page.total,
             "offset": page.offset,
+            "has_more": page.has_more,
             "jobs": page.jobs,
         }))
     }
@@ -750,6 +754,7 @@ pub fn health_json(h: &Health) -> Value {
         "moonraker": h.moonraker,
         "klippy_state": h.klippy_state,
         "failed_components": h.failed_components,
+        "state_message": h.state_message,
         "problem": h.problem,
         "ok": h.ok(),
     })
