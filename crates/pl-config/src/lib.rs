@@ -329,25 +329,22 @@ impl Config {
         Self::from_env_with(|k| std::env::var(k).ok())
     }
 
-    /// A working config from an injected environment, for `docker run` with no
-    /// mounted file. Requires `PRINTLAB_PRINTERS` and `PRINTLAB_LLM_BASE_URL`;
-    /// that is the honest minimum for a service that has to talk to something.
+    /// A config from an injected environment, for `docker run` with no mounted file.
+    ///
+    /// Neither the fleet nor the model endpoint is required, because the console
+    /// can supply both: the documented first run of a fresh container is to start
+    /// it, open the page, and add printers and the endpoint there. A service that
+    /// crash-loops until you edit a file inside it is not configurable from a
+    /// browser, which was the whole point of the settings panel. What is missing
+    /// is printed at startup and refused, in the same words, by a diagnosis.
     ///
     /// The getter is a parameter rather than `std::env::var` because the runtime
     /// settings layer (`Registry`) resolves the same precedence from values
     /// captured at startup, and a test must be able to drive both.
     pub fn from_env_with<G: Fn(&str) -> Option<String>>(get: G) -> Result<Self, Error> {
         let get = |k: &str| get(k).filter(|v| !v.trim().is_empty());
-        let printers = get("PRINTLAB_PRINTERS").ok_or_else(|| {
-            Error::Invalid(
-                "no config file and PRINTLAB_PRINTERS is unset; give one of the two".into(),
-            )
-        })?;
-        let llm_url = get("PRINTLAB_LLM_BASE_URL").ok_or_else(|| {
-            Error::Invalid(
-                "PRINTLAB_LLM_BASE_URL is unset; the service cannot answer without a model".into(),
-            )
-        })?;
+        let printers = get("PRINTLAB_PRINTERS").unwrap_or_default();
+        let llm_url = get("PRINTLAB_LLM_BASE_URL").unwrap_or_default();
         let mut cfg = Self {
             printers: parse_printers(&printers)?,
             llm: Llm {
@@ -479,13 +476,36 @@ impl Config {
         Ok(())
     }
 
+    /// What a diagnosis would need that is not there yet, in words that belong on
+    /// a page and in a log line. Empty means the service can answer a question.
+    ///
+    /// This exists so "boot the container, then configure it from the browser" is
+    /// a supported path instead of a crash loop, without the service ever
+    /// pretending it can help before it can.
+    #[must_use]
+    pub fn unconfigured(&self) -> Vec<&'static str> {
+        let mut missing = Vec::new();
+        if self.printers.is_empty() {
+            missing.push("no printers yet — add one under settings");
+        }
+        if self.llm.base_url.trim().is_empty() || self.llm.model.trim().is_empty() {
+            missing.push("no model endpoint yet — set the base URL and model under settings");
+        }
+        missing
+    }
+
+    /// Whether a diagnosis could run right now.
+    #[must_use]
+    pub fn ready(&self) -> bool {
+        self.unconfigured().is_empty()
+    }
+
     /// Reject configurations that would fail later, in a worse place.
     pub fn validate(&self) -> Result<(), Error> {
-        if self.printers.is_empty() {
-            return Err(Error::Invalid(
-                "printers is empty; nothing to diagnose".into(),
-            ));
-        }
+        // An empty fleet is a valid way to *boot* — that is what a fresh container
+        // looks like before anyone has opened the console. It is not a valid way
+        // to answer a question; `unconfigured` is where that is stated, so the
+        // startup log and the API say the same thing.
         let mut seen: Vec<&str> = Vec::new();
         for p in &self.printers {
             if !seen.contains(&p.name.as_str()) {
@@ -525,9 +545,16 @@ impl Config {
                 }
             }
         }
-        check_url(&self.llm.base_url)?;
-        if self.llm.model.trim().is_empty() {
-            return Err(Error::Invalid("llm.model is empty".into()));
+        // An endpoint is optional at boot (the console sets it), but a half-set
+        // one is a mistake worth naming: URL with no model means nobody chose
+        // which model to ask.
+        if !self.llm.base_url.trim().is_empty() {
+            check_url(&self.llm.base_url)?;
+            if self.llm.model.trim().is_empty() {
+                return Err(Error::Invalid(
+                    "llm.base_url is set but llm.model is empty; name the model to use".into(),
+                ));
+            }
         }
         if self.llm.samples == 0 || self.llm.samples > 9 {
             return Err(Error::Invalid(
@@ -737,9 +764,8 @@ pub fn parse_printers(spec: &str) -> Result<Vec<Printer>, Error> {
             allow_print_start: false,
         });
     }
-    if out.is_empty() {
-        return Err(Error::Invalid("PRINTLAB_PRINTERS is empty".into()));
-    }
+    // A blank list means "no printers", which is a bootable state now that the
+    // console can add them; a malformed entry is still an error.
     Ok(out)
 }
 
@@ -944,11 +970,9 @@ mod tests {
 
     #[test]
     fn nonsense_is_rejected_before_startup() {
+        // An empty `printers` list is deliberately absent from these cases: a
+        // service with no fleet yet is a fresh container, not a broken one.
         let cases = [
-            (
-                "{\"printers\":[],\"llm\":{\"base_url\":\"http://h\",\"model\":\"m\"}}",
-                "empty",
-            ),
             (
                 "{\"printers\":[{\"name\":\"Voron\",\"url\":\"http://h\"}],\"llm\":{\"base_url\":\"http://h\",\"model\":\"m\"}}",
                 "case",
@@ -1006,7 +1030,13 @@ mod tests {
         assert_eq!(ps[0].url, "http://10.0.0.7:7125");
         assert_eq!(ps[0].name, "printer-1");
         assert!(parse_printers("nonsense").is_err());
-        assert!(parse_printers("  ").is_err());
+        // Blank is "no printers", not a malformed list: that is what lets a
+        // container start empty and be configured from the browser.
+        assert!(
+            parse_printers("  ").unwrap().is_empty(),
+            "blank parses to an empty fleet"
+        );
+        assert!(parse_printers(",,").unwrap().is_empty());
     }
 
     #[test]
@@ -1135,4 +1165,38 @@ mod tests {
             assert!(!parse_bool(f), "{f}");
         }
     }
+}
+
+#[test]
+fn an_empty_environment_is_bootable_but_not_ready() {
+    // A container started with nothing in it must come up so the console can
+    // be reached; `ready` is what keeps it from pretending it can answer.
+    let cfg = Config::from_env_with(|_| None).expect("booting with no env is allowed");
+    assert!(cfg.printers.is_empty());
+    assert!(!cfg.ready());
+    assert_eq!(cfg.unconfigured().len(), 2, "{:?}", cfg.unconfigured());
+    cfg.validate().expect("and it validates");
+
+    // Printers alone: the model is still the missing half.
+    let cfg = Config::from_env_with(|k| {
+        (k == "PRINTLAB_PRINTERS").then(|| "a=http://10.0.0.5:7125".to_string())
+    })
+    .unwrap();
+    assert_eq!(cfg.unconfigured().len(), 1, "{:?}", cfg.unconfigured());
+    assert!(cfg.unconfigured()[0].contains("model"));
+
+    // A blank counts as absent, which is how compose writes unset variables.
+    let cfg = Config::from_env_with(|k| match k {
+        "PRINTLAB_PRINTERS" => Some("  ".into()),
+        "PRINTLAB_LLM_BASE_URL" => Some("http://10.0.0.9:8000/v1".into()),
+        _ => None,
+    })
+    .unwrap();
+    assert!(cfg.printers.is_empty());
+
+    // A URL with no model is a mistake, not an unconfigured state.
+    let mut half = cfg;
+    half.llm.model = String::new();
+    let err = half.validate().unwrap_err().to_string();
+    assert!(err.contains("llm.model"), "{err}");
 }

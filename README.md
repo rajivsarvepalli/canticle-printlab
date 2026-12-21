@@ -6,7 +6,7 @@ OrcaSlicer settings to change, in the order to try them.**
 
 ```sh
 cp .env.example .env          # printer URLs, model endpoint, model id
-docker compose up -d --build  # no config file required
+docker compose up -d --build  # or start it empty and finish in the browser
 open http://localhost:8130
 ```
 

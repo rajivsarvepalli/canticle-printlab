@@ -46,6 +46,11 @@ pub enum Error {
     /// The operator has not enabled this action for this printer.
     #[error("{0}")]
     Forbidden(String),
+    /// The deployment is not configured yet. The console is the fix, so the
+    /// message names it: a container that boots empty and then refuses politely
+    /// is a better first run than one that crash-loops until you edit a file.
+    #[error("{0}")]
+    Setup(String),
     /// A printer we tried to reach failed.
     #[error(transparent)]
     Printer(#[from] pl_printers::Error),
@@ -66,6 +71,7 @@ impl Error {
             Self::NotFound(m) => (StatusCode::NOT_FOUND, m.clone()),
             Self::BadRequest(m) => (StatusCode::BAD_REQUEST, m.clone()),
             Self::Forbidden(m) => (StatusCode::FORBIDDEN, m.clone()),
+            Self::Setup(m) => (StatusCode::PRECONDITION_FAILED, m.clone()),
             Self::Record(m) => (StatusCode::INTERNAL_SERVER_ERROR, m.clone()),
             Self::Printer(e) => {
                 // A printer that is down is not the client's fault, but it is
@@ -674,10 +680,14 @@ async fn not_found() -> Response {
 // ---------------------------------------------------------------------------
 
 async fn healthz<B: Backend>(State(app): State<App<B>>) -> Json<Value> {
+    let cfg = app.backend.config();
+    let missing = cfg.unconfigured();
     Json(json!({
         "status": "ok",
-        "printers": app.backend.config().printers.len(),
-        "model": app.backend.config().llm.model,
+        "ready": missing.is_empty(),
+        "missing": missing,
+        "printers": cfg.printers.len(),
+        "model": cfg.llm.model,
         "version": env!("CARGO_PKG_VERSION"),
     }))
 }
@@ -719,6 +729,8 @@ async fn config_route<B: Backend>(State(app): State<App<B>>) -> Json<Value> {
             "max_gcode_bytes": cfg.web.max_gcode_bytes,
         },
         "recording": cfg.web.record_path,
+        "ready": cfg.ready(),
+        "missing": cfg.unconfigured(),
     }))
 }
 
@@ -1047,8 +1059,29 @@ async fn diagnose<B: Backend>(
 ) -> Result<Json<Value>, Error> {
     let cfg = app.backend.config();
     let ask = body.into_ask(&cfg)?;
+    not_ready(&cfg, &ask)?;
     let report = app.backend.diagnose(&ask).await?;
     Ok(Json(report.to_json()))
+}
+
+/// Refuse a diagnosis that cannot work yet, in the same words the startup log
+/// used. Naming settings is the point: this state is fixable from the page the
+/// caller is already looking at.
+fn not_ready(cfg: &pl_config::Config, ask: &Ask) -> Result<(), Error> {
+    if cfg.llm.base_url.trim().is_empty() || cfg.llm.model.trim().is_empty() {
+        return Err(Error::Setup(
+            "no model endpoint configured — open settings, set the base URL and the model, and save"
+                .into(),
+        ));
+    }
+    // A program handed over directly needs no fleet at all.
+    if ask.program.as_deref().unwrap_or("").trim().is_empty() && cfg.printers.is_empty() {
+        return Err(Error::Setup(
+            "no printers configured — add one under settings, or send the G-code text itself"
+                .into(),
+        ));
+    }
+    Ok(())
 }
 
 /// The same thing over `multipart/form-data`, because `curl -F` is how people
@@ -1105,17 +1138,16 @@ async fn diagnose_upload<B: Backend>(
             cfg.web.max_images
         )));
     }
-    let report = app
-        .backend
-        .diagnose(&Ask {
-            printer,
-            filename,
-            program,
-            notes,
-            images,
-            source: None,
-        })
-        .await?;
+    let ask = Ask {
+        printer,
+        filename,
+        program,
+        notes,
+        images,
+        source: None,
+    };
+    not_ready(&cfg, &ask)?;
+    let report = app.backend.diagnose(&ask).await?;
     Ok(Json(report.to_json()))
 }
 

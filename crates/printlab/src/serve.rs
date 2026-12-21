@@ -157,6 +157,12 @@ pub fn serve_cmd(args: &[String]) -> Result<(), String> {
     if cfg.llm.api_key.is_none() {
         outln!("  note: no llm api key configured (fine for llama.cpp, not for a gateway)");
     }
+    // Booting unconfigured is supported — the console is how you finish the
+    // setup — but it has to be loud, or the first thing the operator learns is
+    // that a diagnosis 412s for a reason nobody mentioned.
+    for missing in cfg.unconfigured() {
+        outln!("  note: {missing}");
+    }
     if reg.has_saved() {
         outln!(
             "  note: settings saved from the console override the file and the environment ({}); clear them in Settings",
@@ -341,6 +347,17 @@ pub fn ping_cmd(args: &[String]) -> Result<(), String> {
                 .and_then(serde_json::Value::as_str)
                 .unwrap_or("?"),
         );
+        // Alive and ready are different questions, and `printlab ping` is the
+        // container healthcheck: a service waiting to be configured from the
+        // console must stay up, so this is a note and never a failure.
+        if parsed.get("ready").and_then(serde_json::Value::as_bool) == Some(false) {
+            let missing: Vec<&str> = parsed
+                .get("missing")
+                .and_then(serde_json::Value::as_array)
+                .map(|a| a.iter().filter_map(serde_json::Value::as_str).collect())
+                .unwrap_or_default();
+            outln!("  not ready: {}", missing.join("; "));
+        }
         Ok(())
     })
 }

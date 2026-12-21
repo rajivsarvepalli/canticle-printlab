@@ -110,10 +110,19 @@ docker compose up -d --build
 open http://localhost:8130
 ```
 
-No config file is required: `PRINTLAB_PRINTERS` plus `PRINTLAB_LLM_BASE_URL`
-plus `PRINTLAB_MODEL` is a complete configuration. Mount
-`config/printlab.json` only when you want per-printer nozzle sizes, measured
-flow curves, or Moonraker API keys.
+Nothing is required to start: `docker run -p 8130:8130 canticle-printlab serve`
+comes up with an empty fleet and no model endpoint, serves the page, and says so —
+in the log, in `/healthz` (`ready: false`, `missing: [...]`), and in the status line
+of the page. The console is then how you finish the setup, which is the only way a
+browser-configured tool can work on a machine you have not shell-accessed yet.
+A diagnosis from that state is refused with `412` and the words "open settings",
+never answered from nothing.
+
+`PRINTLAB_PRINTERS`, `PRINTLAB_LLM_BASE_URL` and `PRINTLAB_MODEL` remain the fast
+path and `config/printlab.json` is where per-printer nozzle sizes, measured flow
+curves and Moonraker API keys go. The compose file deliberately keeps `:?` guards
+on the endpoint and model, so a compose deployment that forgot them fails at
+`docker compose up` rather than booting something that cannot answer.
 
 Two network facts that cost people an hour each:
 
@@ -149,6 +158,10 @@ The header's **settings** button opens the console:
   Klipper's state and how many G-code files it can see, so a typo is caught here
   rather than in a diagnosis. Per-printer Moonraker API keys are supported, and
   `allow_print_start` is a checkbox that is off by default.
+
+The fleet may be empty — that is what a first run looks like — and saving from the
+console adds printers to a running service with no restart. Removing every printer
+is allowed too; the service keeps serving the page and reports itself not ready.
 
 Precedence, highest first: **saved settings → environment → config file →
 defaults**. Everything in the page shows where a value came from
@@ -227,7 +240,7 @@ is in its INPUT path — there, an allow rule genuinely is needed.
 | Route | Method | Purpose |
 |---|---|---|
 | `/` | GET | the page |
-| `/healthz` | GET | liveness; `printlab ping` calls this |
+| `/healthz` | GET | liveness plus readiness: `ready`, `missing[]`, printer count, model |
 | `/api/config` | GET | printers, model, limits — secrets removed |
 | `/api/printers` | GET | health of every printer, with `ok` resolved |
 | `/api/printers/{name}/files?q=` | GET | G-code listing, newest first, up to 300 |

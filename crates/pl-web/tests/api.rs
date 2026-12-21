@@ -874,9 +874,29 @@ async fn a_console_save_that_would_break_the_service_is_refused() {
         "name the field: {err}"
     );
 
-    // No printers at all: refused, not half-applied.
-    let (status, _, err) = call(make(), post("/api/settings", json!({"printers": []}))).await;
-    assert_eq!(status, StatusCode::BAD_REQUEST, "{err}");
+    // Deleting every printer is allowed: an empty fleet is a fresh container
+    // waiting for its operator, not a broken config. What has to change is
+    // readiness, and that has to be visible to the page.
+    let dir = scratch_dir("empty-fleet");
+    let app = App::new(Live::new(Registry::in_memory_at(
+        config(),
+        dir.join("settings.json"),
+    )));
+    let (status, _, saved) =
+        call(app.clone(), post("/api/settings", json!({"printers": []}))).await;
+    assert_eq!(status, StatusCode::OK, "{saved}");
+    assert!(saved["printers"].as_array().unwrap().is_empty());
+    let (_, _, health) = call(app, get("/healthz")).await;
+    assert_eq!(health["ready"], false, "{health}");
+    assert!(
+        health["missing"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|m| m.as_str().unwrap_or_default().contains("printers")),
+        "say which half is missing: {health}"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
 
     // A printer URL with a path double-prefixes every endpoint.
     let (status, _, _) = call(
@@ -1021,4 +1041,124 @@ fn post_empty(path: &str) -> axum::http::Request<Body> {
         .header("content-type", "application/json")
         .body(Body::empty())
         .unwrap()
+}
+
+#[tokio::test]
+async fn an_unconfigured_service_boots_and_says_what_is_missing() {
+    // The fresh-container path. Nothing in the environment, no mounted file: the
+    // console is the only way left to configure it, so this state must serve the
+    // page rather than crash-loop. What it must not do is *answer* — a report
+    // invented without a model would be worse than a refusal.
+    let mut bare = config();
+    bare.printers.clear();
+    bare.llm.base_url = String::new();
+    bare.llm.model = String::new();
+    bare.validate()
+        .expect("an empty fleet and no endpoint still boot");
+    let app = App::new(Fake::default().with_cfg(bare));
+
+    let (status, _, health) = call(app.clone(), get("/healthz")).await;
+    assert_eq!(status, StatusCode::OK, "liveness is not readiness");
+    assert_eq!(health["status"], "ok");
+    assert_eq!(health["ready"], false);
+    assert_eq!(
+        health["missing"].as_array().unwrap().len(),
+        2,
+        "both halves are named"
+    );
+
+    // The page reads this to decide whether to nag.
+    let (_, _, boot) = call(app.clone(), get("/api/config")).await;
+    assert_eq!(boot["ready"], false);
+    let missing = boot["missing"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(Value::as_str)
+        .collect::<Vec<_>>()
+        .join(" ");
+    assert!(missing.contains("printers"), "{missing}");
+    assert!(missing.contains("model"), "{missing}");
+    assert!(missing.contains("settings"), "{missing}");
+
+    // A diagnosis from this state refuses, and names the fix.
+    let (status, _, body) = call(
+        app.clone(),
+        post(
+            "/api/diagnose",
+            json!({"printer": "voron", "filename": "benchy.gcode"}),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::PRECONDITION_FAILED, "{body}");
+    let error = body["error"].as_str().unwrap_or_default().to_lowercase();
+    assert!(error.contains("model"), "{error}");
+    assert!(error.contains("settings"), "{error}");
+
+    // Half-configured points at the half that is missing, not at both.
+    let mut no_fleet = config();
+    no_fleet.printers.clear();
+    let (status, _, body) = call(
+        App::new(Fake::default().with_cfg(no_fleet)),
+        post(
+            "/api/diagnose",
+            json!({"printer": "voron", "filename": "benchy.gcode"}),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::PRECONDITION_FAILED, "{body}");
+    let error = body["error"].as_str().unwrap_or_default().to_lowercase();
+    assert!(error.contains("printers"), "{error}");
+    assert!(!error.contains("model endpoint"), "{error}");
+
+    // A program handed over directly needs no fleet — so with a model set it is
+    // allowed through, which is the `--gcode -` use case over HTTP.
+    let mut no_fleet = config();
+    no_fleet.printers.clear();
+    let (status, _, body) = call(
+        App::new(Fake::default().with_cfg(no_fleet)),
+        post("/api/diagnose", json!({"gcode": "G1 X10 F6000"})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+}
+
+#[tokio::test]
+async fn a_container_boots_empty_and_the_console_finishes_the_setup() {
+    // The story the crash-loop broke: start with nothing, then configure from
+    // the browser, then serve. Same process, no restart.
+    let dir = scratch_dir("bootstrap");
+    let overlay = dir.join("settings.json");
+    let mut bare = config();
+    bare.printers.clear();
+    bare.llm.base_url = String::new();
+    bare.llm.model = String::new();
+    let app = App::new(Live::new(Registry::in_memory_at(bare, overlay.clone())));
+
+    let (_, _, before) = call(app.clone(), get("/healthz")).await;
+    assert_eq!(before["ready"], false);
+
+    let (status, _, saved) = call(
+        app.clone(),
+        post(
+            "/api/settings",
+            json!({
+                "printers": [{"name": "voron", "url": "http://10.0.0.5:7125"}],
+                "llm": {"base_url": "http://10.0.0.9:8000/v1", "model": "qwen-vl"}
+            }),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{saved}");
+
+    let (_, _, after) = call(app.clone(), get("/healthz")).await;
+    assert_eq!(after["ready"], true, "the same process is now usable");
+    assert_eq!(after["printers"], 1);
+    assert_eq!(after["model"], "qwen-vl");
+
+    // And it stays configured: the overlay is what a restart would read.
+    let reloaded = Registry::load(None, &overlay, |_| None).unwrap();
+    assert_eq!(reloaded.config.printers.len(), 1);
+    assert!(reloaded.config.ready());
+    let _ = std::fs::remove_dir_all(&dir);
 }

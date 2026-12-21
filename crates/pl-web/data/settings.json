@@ -1,0 +1,4 @@
+{
+  "printers": [],
+  "$comment": "Written by the printlab web console. This file overrides config/printlab.json and the PRINTLAB_* environment. Delete it (or press Reset in Settings) to fall back to them. It may contain an API key: keep it out of version control."
+}

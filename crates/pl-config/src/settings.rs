@@ -807,11 +807,16 @@ mod tests {
         assert!(on_disk.contains("sk-ui"), "the key is stored to be reused");
         assert!(on_disk.contains("$comment"), "and the file says what it is");
 
-        let reloaded = Registry::load(None, &path, |_| None);
-        // No printers from the environment this time: the overlay carries them
-        // only if they were saved, so this load must fail cleanly rather than
-        // start a service that can talk to nothing.
-        assert!(reloaded.is_err(), "load with no printers is an error");
+        let reloaded =
+            Registry::load(None, &path, |_| None).expect("a service with no fleet still boots");
+        // No printers and no endpoint from the environment this time: the overlay
+        // carries them only if they were saved. Starting anyway is the point —
+        // that is a fresh container waiting for its operator to open the console —
+        // but it must report itself as unusable rather than a service that can
+        // answer.
+        assert!(!reloaded.config.ready());
+        assert_eq!(reloaded.config.unconfigured().len(), 2);
+        assert!(reloaded.config.validate().is_ok());
 
         let reloaded = env_registry(&path);
         assert_eq!(reloaded.config.llm.model, "qwen-vl", "survives a restart");

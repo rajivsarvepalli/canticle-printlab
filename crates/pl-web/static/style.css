@@ -275,6 +275,17 @@ button.ghost:hover {
   border-color: var(--accent);
 }
 
+/* Setup incomplete: the way to the fix is the button you are being pointed at,
+   so it is the one thing in the header that is not grey. */
+button.ghost.needs-attention {
+  border-color: var(--warn);
+  color: var(--warn);
+}
+
+button.ghost.needs-attention::before {
+  content: "●  ";
+}
+
 /* photos ------------------------------------------------------------------ */
 .drop {
   display: block;

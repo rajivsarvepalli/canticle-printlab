@@ -144,6 +144,63 @@ code=$(curl -s -o /tmp/printlab-history.out -w '%{http_code}' \
 grep -q 'server/history/jobs' /tmp/printlab-history.out \
     || { echo "  FAIL: the history URL is not the documented one"; exit 1; }
 
+echo "serve: a container with nothing in it comes up and says what it needs"
+# The fresh-container path, which is also how the console gets used at all: no
+# printers, no model, no config file. It must serve the page (that is where the
+# setup happens), refuse to answer in words that name the fix, and become ready
+# as the console saves. A crash loop here makes the product unusable until you
+# edit a file inside the container — the exact thing the settings panel replaced.
+EMPTY_PORT=$((PORT + 7))
+EMPTY=/tmp/printlab-empty-$$.json
+rm -f "$EMPTY"
+# $BIN is relative to the repo, and this one runs from /tmp so it cannot see
+# ./config/printlab.json either — which is the state being tested.
+BIN_ABS="$(cd "$(dirname "$BIN")" && pwd)/$(basename "$BIN")"
+( cd /tmp && exec env -u PRINTLAB_PRINTERS -u PRINTLAB_LLM_BASE_URL -u PRINTLAB_MODEL \
+    -u PRINTLAB_RECORD PRINTLAB_SETTINGS="$EMPTY" \
+    PRINTLAB_BIND="127.0.0.1:${EMPTY_PORT}" "$BIN_ABS" serve \
+    >/tmp/printlab-empty.log 2>&1 ) &
+EMPTY_SERVER=$!
+trap 'kill $SERVER $EMPTY_SERVER 2>/dev/null || true; rm -f "$SETTINGS" "$EMPTY"' EXIT
+for _ in $(seq 1 50); do
+    curl -fsS "http://127.0.0.1:${EMPTY_PORT}/healthz" >/dev/null 2>&1 && break
+    sleep 0.1
+done
+curl -fsS "http://127.0.0.1:${EMPTY_PORT}/" | grep -q 'id="diagnose"' || {
+    echo "  FAIL: an unconfigured service did not serve the page"; cat /tmp/printlab-empty.log; exit 1; }
+curl -fsS "http://127.0.0.1:${EMPTY_PORT}/healthz" | grep -q '"ready":false'
+curl -fsS "http://127.0.0.1:${EMPTY_PORT}/api/config" | grep -q 'no printers yet'
+grep -q 'note: no printers' /tmp/printlab-empty.log || {
+    echo "  FAIL: startup did not say the fleet is empty"; cat /tmp/printlab-empty.log; exit 1; }
+grep -q 'note: no model endpoint' /tmp/printlab-empty.log || {
+    echo "  FAIL: startup did not say the endpoint is missing"; exit 1; }
+
+code=$(curl -s -o /tmp/printlab-refused.out -w '%{http_code}' -X POST \
+    "http://127.0.0.1:${EMPTY_PORT}/api/diagnose" -H 'content-type: application/json' \
+    -d '{"printer":"nobody","filename":"benchy.gcode"}')
+[ "$code" = "412" ] || { echo "  FAIL: unconfigured diagnose -> $code"; cat /tmp/printlab-refused.out; exit 1; }
+grep -q 'model endpoint' /tmp/printlab-refused.out || {
+    echo "  FAIL: the refusal does not name the model: $(cat /tmp/printlab-refused.out)"; exit 1; }
+
+# Set the model only: the complaint must move to the fleet, not stay on the model.
+curl -fsS -X POST "http://127.0.0.1:${EMPTY_PORT}/api/settings" -H 'content-type: application/json' \
+    -d '{"llm":{"base_url":"http://127.0.0.1:1/v1","model":"half-configured"}}' >/dev/null
+curl -s -X POST "http://127.0.0.1:${EMPTY_PORT}/api/diagnose" -H 'content-type: application/json' \
+    -d '{"printer":"nobody","filename":"benchy.gcode"}' | grep -q 'no printers configured' || {
+    echo "  FAIL: with a model set it should complain about printers instead"; exit 1; }
+
+# Finish the setup the way a person would, in the same process, no restart.
+curl -fsS -X POST "http://127.0.0.1:${EMPTY_PORT}/api/settings" -H 'content-type: application/json' \
+    -d '{"printers":[{"name":"voron","url":"http://127.0.0.1:1"}]}' >/dev/null
+curl -fsS "http://127.0.0.1:${EMPTY_PORT}/healthz" | grep -q '"ready":true'
+curl -fsS "http://127.0.0.1:${EMPTY_PORT}/api/config" | grep -q '"model":"half-configured"'
+curl -fsS "http://127.0.0.1:${EMPTY_PORT}/api/config" | grep -q '"label":"voron"'
+# A program handed over directly needs no fleet, and that must stay true.
+curl -fsS "http://127.0.0.1:${EMPTY_PORT}/api/config" >/dev/null && \
+    $BIN ping "http://127.0.0.1:${EMPTY_PORT}/healthz" | grep -q '1 printer(s)'
+kill $EMPTY_SERVER 2>/dev/null || true
+rm -f "$EMPTY" /tmp/printlab-refused.out
+
 echo "serve: bad input is refused before a model call"
 code=$(curl -s -o /dev/null -w '%{http_code}' -X POST "http://127.0.0.1:${PORT}/api/diagnose" \
     -H 'content-type: application/json' -d '{"gcode":"G1 X1 F600","images":[{"name":"x.pdf","data":"JVBERi0xLjQ="}]}')

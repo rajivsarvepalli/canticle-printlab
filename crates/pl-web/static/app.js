@@ -93,6 +93,11 @@ async function boot() {
     state.source = null;
   }
   showModel();
+  // Booting empty is supported: the console finishes the setup. Say what is
+  // missing in the same words the log used, before anything else fills the line.
+  const missing = state.cfg.missing || [];
+  if (missing.length) status(missing.join(" · "));
+  $("nav-settings").classList.toggle("needs-attention", missing.length > 0);
   $("record-note").textContent = state.cfg.recording
     ? `runs are recorded to ${state.cfg.recording}`
     : "runs are not recorded";
@@ -109,10 +114,13 @@ async function boot() {
 
 function showModel() {
   const llm = state.cfg.llm;
-  $("model").textContent = llm.model;
-  $("model").title = `${llm.responses_url}\nsamples ${llm.samples} @ T${llm.temperature}, photos ${
-    llm.send_images ? "on" : "off"
-  }, key ${llm.api_key_set ? "set" : "none"}`;
+  const set = llm.base_url && llm.model;
+  $("model").textContent = set ? llm.model : "model not set";
+  $("model").title = set
+    ? `${llm.responses_url}\nsamples ${llm.samples} @ T${llm.temperature}, photos ${
+        llm.send_images ? "on" : "off"
+      }, key ${llm.api_key_set ? "set" : "none"}`
+    : "open settings and set the model endpoint";
 }
 
 async function refreshHealth() {
