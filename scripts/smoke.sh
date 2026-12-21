@@ -53,6 +53,22 @@ bytes=$(printf '%s' "$ev" | wc -c | tr -d ' ')
 [ "$bytes" -lt 8000 ] || { echo "  FAIL: evidence is ${bytes} bytes"; exit 1; }
 echo "  ${bytes} bytes of evidence for a $(wc -c < examples/patterns/corner_grid.gcode | tr -d ' ')-byte program"
 
+echo "static: the page's script parses, and every element it wants exists"
+if command -v node >/dev/null 2>&1; then
+    node --check crates/pl-web/static/app.js
+else
+    echo "  (no node here: skipping the syntax check)"
+fi
+missing=0
+for id in $(grep -o '\$("[a-z-]*")' crates/pl-web/static/app.js | sed 's/.*("\(.*\)")/\1/' | sort -u); do
+    if ! grep -q "id=\"$id\"" crates/pl-web/static/index.html; then
+        echo "  FAIL: app.js reaches for #$id and index.html has no such element"
+        missing=1
+    fi
+done
+[ "$missing" = "0" ] || exit 1
+echo "  $(grep -o '\$("[a-z-]*")' crates/pl-web/static/app.js | sort -u | wc -l | tr -d ' ') element ids resolve"
+
 echo "serve: the service answers over a real socket"
 export PRINTLAB_PRINTERS="smoke=http://127.0.0.1:1" \
        PRINTLAB_LLM_BASE_URL="http://127.0.0.1:1/v1" \
