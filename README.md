@@ -72,7 +72,7 @@ Read [`docs/DESIGN.md`](docs/DESIGN.md) for the reasoning,
 }
 ```
 
-`GET /api/diagnose` also returns `text`, the same plain-text report
+The `POST /api/diagnose` response also carries `text`: the same plain-text report
 `printlab diagnose` prints, so a Klipper macro can `curl` it into a notification.
 
 ## Why the answer is checkable

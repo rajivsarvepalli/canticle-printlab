@@ -53,7 +53,8 @@ jobs:
           docker run --rm --entrypoint sh canticle-printlab:ci -c 'ldd /usr/local/bin/printlab' | tail -5
           docker run --rm canticle-printlab:ci help | grep -q COMMANDS
           docker run --rm canticle-printlab:ci orca --key flow | grep -q filament_flow_ratio
-          docker run --rm canticle-printlab:ci diagnose --gcode - --no-llm --flow-ceiling 12 \
+          # -i, or stdin is /dev/null and `--gcode -` reads an empty program.
+          docker run -i --rm canticle-printlab:ci diagnose --gcode - --no-llm --flow-ceiling 12 \
             < examples/patterns/line_width_strip.gcode | grep -q max_observed_mm3_s
       - name: health check inside the image
         run: |
