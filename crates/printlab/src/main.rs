@@ -82,6 +82,53 @@ SEE ALSO
     product, docs/LOOP.md for the protocol, docker-compose.yml to run it.
 ";
 
+/// Write one line to stdout without panicking when the reader has stopped
+/// listening.
+///
+/// `printlab orca | head`, `printlab plan | grep -q`, and every pipe in
+/// `scripts/smoke.sh` close the read end while we are still writing. `println!`
+/// turns that into a panic with `failed printing to stdout: Broken pipe`, which
+/// is a bug in a command-line tool: the reader hanging up is normal, and the
+/// usual reason is that they got what they came for.
+///
+/// SIGPIPE would be the one-call fix, but setting a signal handler needs
+/// `unsafe` and this workspace forbids it — so the error is handled where it
+/// happens instead, and the process exits 0 the way `yes | head` expects.
+pub fn write_out(text: &str, newline: bool) {
+    use std::io::Write;
+    let stdout = std::io::stdout();
+    let mut lock = stdout.lock();
+    let wrote = lock
+        .write_all(text.as_bytes())
+        .and_then(|()| {
+            if newline {
+                lock.write_all(b"\n")
+            } else {
+                Ok(())
+            }
+        })
+        .and_then(|()| lock.flush());
+    if let Err(e) = wrote {
+        if e.kind() == std::io::ErrorKind::BrokenPipe {
+            std::process::exit(0);
+        }
+        eprintln!("error: stdout: {e}");
+    }
+}
+
+/// `println!` that survives a closed pipe. See [`write_out`].
+#[macro_export]
+macro_rules! outln {
+    () => { $crate::write_out("", true) };
+    ($($arg:tt)*) => { $crate::write_out(&format!($($arg)*), true) };
+}
+
+/// `print!` that survives a closed pipe. See [`write_out`].
+#[macro_export]
+macro_rules! out {
+    ($($arg:tt)*) => { $crate::write_out(&format!($($arg)*), false) };
+}
+
 fn main() -> ExitCode {
     let argv: Vec<String> = std::env::args().skip(1).collect();
     let Some(command) = argv.first().map(String::as_str) else {
@@ -108,13 +155,13 @@ fn dispatch(command: &str, args: &[String]) -> Result<(), String> {
         "quote" => quote_cmd(args),
         "sweep" => sweep_cmd(args),
         "plan" => {
-            print!("{}", pl_loop::demo_trace());
+            out!("{}", pl_loop::demo_trace());
             Ok(())
         }
         "ledger" => ledger_cmd(args),
         "check" => check_cmd(args),
         "help" | "--help" | "-h" => {
-            println!("{USAGE}");
+            outln!("{USAGE}");
             Ok(())
         }
         other => Err(format!("unknown command {other:?}; try `printlab help`")),
@@ -152,7 +199,7 @@ fn features_cmd(args: &[String]) -> Result<(), String> {
         // in `flow` still point at the worst line.
         f.layer_stats.clear();
     }
-    println!("{}", f.to_json());
+    outln!("{}", f.to_json());
     if let Some(flow) = &f.flow {
         eprintln!("{}", flow.summary());
     }
@@ -173,7 +220,7 @@ fn quote_cmd(args: &[String]) -> Result<(), String> {
     let start = before.saturating_sub(context);
     for (i, line) in program.lines().enumerate().skip(start).take(context * 2) {
         let marker = if i + 1 == before + 1 { "->" } else { "  " };
-        println!("{marker} {i:6} {line}");
+        outln!("{marker} {i:6} {line}");
     }
     Ok(())
 }
@@ -207,7 +254,7 @@ fn sweep_cmd(args: &[String]) -> Result<(), String> {
             std::fs::write(&path, &program).map_err(|e| format!("{path}: {e}"))?;
             eprintln!("wrote {path} ({} lines)", program.lines().count());
         }
-        None => print!("{program}"),
+        None => out!("{program}"),
     }
     Ok(())
 }
@@ -221,7 +268,7 @@ fn ledger_cmd(args: &[String]) -> Result<(), String> {
             .as_ref()
             .map(|d| format!("{}", d.accepted))
             .unwrap_or_else(|| "pending".into());
-        println!(
+        outln!(
             "{}  {:<20} {} -> {}  [{}] {}",
             e.id,
             e.change.param,
@@ -246,7 +293,7 @@ fn ledger_cmd(args: &[String]) -> Result<(), String> {
         for m in ["line_width_mm", "corner_radius_mm"] {
             let curve = ledger.dose_response(p, m);
             if curve.len() >= 2 {
-                println!("dose-response {p} -> {m}: {:?}", curve);
+                outln!("dose-response {p} -> {m}: {:?}", curve);
             }
         }
     }
@@ -261,7 +308,7 @@ fn check_cmd(args: &[String]) -> Result<(), String> {
         .unwrap_or(14.0);
     let report =
         pl_gcode::flow::analyze(&program, &Extruder::default(), &FlowCeiling::flat(ceiling));
-    println!("{}", report.summary());
+    outln!("{}", report.summary());
     if report.has_violations() {
         Err("flow ceiling exceeded".into())
     } else {

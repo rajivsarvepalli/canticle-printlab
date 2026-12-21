@@ -5,7 +5,7 @@
 //! run it from a Klipper macro or over ssh. It is also the path the tests use:
 //! a diagnosis with no printer and no network is a function call.
 
-use crate::{flag, serve::config_from_args};
+use crate::{flag, out, outln, serve::config_from_args};
 use pl_config::Config;
 use pl_diagnose::{digest, Ask, Engine, Image};
 use pl_llm::ResponsesApi;
@@ -132,7 +132,7 @@ pub fn diagnose_cmd(args: &[String]) -> Result<(), String> {
         let printer = flag(args, "--printer").and_then(|n| cfg.printer(&n));
         let ev = digest(&program, printer, ceiling_for(args, &cfg, printer));
         let json = serde_json::to_value(&ev).map_err(|e| e.to_string())?;
-        println!(
+        outln!(
             "{}",
             serde_json::to_string_pretty(&json).unwrap_or_default()
         );
@@ -178,12 +178,12 @@ pub fn diagnose_cmd(args: &[String]) -> Result<(), String> {
         .map_err(|e| e.to_string())?;
 
     if args.iter().any(|a| a == "--json") {
-        println!(
+        outln!(
             "{}",
             serde_json::to_string_pretty(&report.to_json()).unwrap_or_default()
         );
     } else {
-        print!("{}", report.summary_text());
+        out!("{}", report.summary_text());
     }
     if let Some(out) = flag(args, "--out") {
         std::fs::write(&out, report.summary_text()).map_err(|e| format!("write {out}: {e}"))?;
@@ -213,7 +213,7 @@ pub fn orca_cmd(args: &[String]) -> Result<(), String> {
     if let Some(key) = flag(args, "--key") {
         return match pl_orca::find(&key) {
             Some(s) => {
-                println!("{}", serde_json::to_string_pretty(&s).unwrap_or_default());
+                outln!("{}", serde_json::to_string_pretty(&s).unwrap_or_default());
                 Ok(())
             }
             None => Err(format!(
@@ -223,18 +223,21 @@ pub fn orca_cmd(args: &[String]) -> Result<(), String> {
     }
     let catalog = pl_orca::catalog();
     if args.iter().any(|a| a == "--json") {
-        println!(
+        outln!(
             "{}",
             serde_json::to_string_pretty(&catalog).unwrap_or_default()
         );
         return Ok(());
     }
-    println!(
+    outln!(
         "{:<38} {:<26} {:>8} {:<10} DIALOG",
-        "KEY", "UI PATH", "UNIT", "RUNTIME"
+        "KEY",
+        "UI PATH",
+        "UNIT",
+        "RUNTIME"
     );
     for s in &catalog {
-        println!(
+        outln!(
             "{:<38} {:<26} {:>8} {:<10} {}",
             s.key,
             s.label,
@@ -245,7 +248,7 @@ pub fn orca_cmd(args: &[String]) -> Result<(), String> {
             s.scope.pane(),
         );
     }
-    println!(
+    outln!(
         "\n{} settings; {} can be tested at runtime without a re-slice",
         catalog.len(),
         catalog.iter().filter(|s| s.runtime_testable()).count()

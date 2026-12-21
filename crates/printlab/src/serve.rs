@@ -4,7 +4,7 @@
 //! Both take the same config resolution, so what `doctor` reports is exactly
 //! what `serve` will use: same file, same environment overrides, same secrets.
 
-use crate::flag;
+use crate::{flag, outln};
 use pl_config::Config;
 use pl_web::{App, Backend as _, Live};
 use std::io::Read;
@@ -74,20 +74,20 @@ pub fn serve_cmd(args: &[String]) -> Result<(), String> {
     init_tracing();
     // Log the resolved config on startup, because "which printer was that
     // again?" should never require reading a file inside a container.
-    println!("{cfg}");
-    println!();
-    println!(
+    outln!("{cfg}");
+    outln!();
+    outln!(
         "  printlab serving on http://{} (Ctrl-C to stop)",
         cfg.web.bind
     );
-    println!(
+    outln!(
         "  {} printer(s), model {} via {}",
         cfg.printers.len(),
         cfg.llm.model,
         cfg.llm.responses_url()
     );
     if cfg.llm.api_key.is_none() {
-        println!("  note: no llm api key configured (fine for llama.cpp, not for a gateway)");
+        outln!("  note: no llm api key configured (fine for llama.cpp, not for a gateway)");
     }
 
     let runtime = tokio::runtime::Builder::new_multi_thread()
@@ -115,8 +115,8 @@ pub fn doctor_cmd(args: &[String]) -> Result<(), String> {
         .build()
         .map_err(|e| format!("runtime: {e}"))?;
     runtime.block_on(async move {
-        println!("{cfg}");
-        println!();
+        outln!("{cfg}");
+        outln!();
         let live = Live::new(cfg.clone());
         let mut bad = 0usize;
         for p in &cfg.printers {
@@ -125,7 +125,7 @@ pub fn doctor_cmd(args: &[String]) -> Result<(), String> {
             if !h.ok() {
                 bad += 1;
             }
-            println!(
+            outln!(
                 "  [{mark}] {:<16} {} {}{}",
                 p.name,
                 h.klippy_state,
@@ -149,7 +149,7 @@ pub fn doctor_cmd(args: &[String]) -> Result<(), String> {
                     })
                     .unwrap_or_default();
                 let have = ids.iter().any(|id| id == &cfg.llm.model);
-                println!(
+                outln!(
                     "  [{}] llm {} at {}",
                     if have { "ok  " } else { "WARN" },
                     if have {
@@ -160,25 +160,25 @@ pub fn doctor_cmd(args: &[String]) -> Result<(), String> {
                     cfg.llm.models_url()
                 );
                 if !ids.is_empty() {
-                    println!("        offered: {}", ids.join(", "));
+                    outln!("        offered: {}", ids.join(", "));
                 }
                 if !have {
                     bad += 1;
                 }
             }
             Err(e) => {
-                println!("  [FAIL] llm {}: {e}", cfg.llm.models_url());
+                outln!("  [FAIL] llm {}: {e}", cfg.llm.models_url());
                 bad += 1;
             }
         }
-        println!();
-        println!(
+        outln!();
+        outln!(
             "  prompt: {} bytes of instructions, {} catalog settings, {} sample(s)",
             pl_diagnose::instructions(&cfg).len(),
             pl_orca::catalog().len(),
             cfg.llm.samples
         );
-        println!(
+        outln!(
             "  limits: {} images, {} MiB each, {} MiB gcode, record {}",
             cfg.web.max_images,
             cfg.web.max_image_bytes / 1048576,
@@ -188,7 +188,7 @@ pub fn doctor_cmd(args: &[String]) -> Result<(), String> {
         if bad > 0 {
             Err(format!("{bad} problem(s) found"))
         } else {
-            println!("  everything answers");
+            outln!("  everything answers");
             Ok(())
         }
     })
@@ -229,7 +229,7 @@ pub fn ping_cmd(args: &[String]) -> Result<(), String> {
         if parsed.get("status").and_then(serde_json::Value::as_str) != Some("ok") {
             return Err(format!("{url}: {parsed}"));
         }
-        println!(
+        outln!(
             "{url} ok in {} ms ({} printer(s), model {})",
             started.elapsed().as_millis(),
             parsed

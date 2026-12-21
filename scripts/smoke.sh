@@ -37,6 +37,13 @@ if $BIN orca --key warp_speed >/dev/null 2>&1; then
 fi
 [ "$($BIN orca --json | grep -c '"key"')" -gt 40 ] || { echo "  FAIL: catalog too small"; exit 1; }
 
+echo "pipes: quitting the reader must not panic the writer"
+set -o pipefail
+$BIN orca | head -2 >/dev/null
+$BIN plan | grep -q RunTest
+$BIN sweep line-width | head -1 >/dev/null
+set +o pipefail
+
 echo "evidence: a file digests to kilobytes, not the file"
 ev=$($BIN diagnose --gcode examples/patterns/corner_grid.gcode --no-llm --flow-ceiling 14 2>/dev/null)
 printf '%s' "$ev" | grep -q '"max_observed_mm3_s"'
