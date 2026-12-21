@@ -132,6 +132,17 @@ impl ResponsesApi {
         }
     }
 
+    /// Build on a shared HTTP client, so a service that rebuilds its config on
+    /// every settings save does not also rebuild the connection pool.
+    ///
+    /// The shared client's own timeout wins if it is shorter than
+    /// `cfg.timeout_secs`, which is why the web service builds one with a
+    /// generous timeout and lets per-request config stay advisory.
+    #[must_use]
+    pub fn with_client(cfg: LlmConfig, http: reqwest::Client) -> Self {
+        Self { http, cfg }
+    }
+
     /// The config in use, with the key redacted by the caller's judgement.
     #[must_use]
     pub fn config(&self) -> &LlmConfig {
@@ -341,6 +352,102 @@ pub fn request(
         });
     }
     body
+}
+
+/// Ask an arbitrary endpoint which models it offers, without a saved client.
+///
+/// This is what the settings page's "test connection" button calls: it has a base
+/// URL and maybe a key, and it needs an answer *before* anything is persisted.
+/// `/v1/models` is used rather than a completion because it is free, instant, and
+/// distinguishes "wrong host" from "host is up but does not have that model" —
+/// the failure that otherwise costs a whole diagnosis to discover.
+pub async fn probe(base_url: &str, api_key: Option<&str>) -> Result<Vec<String>, Error> {
+    let client = reqwest::Client::builder()
+        .timeout(std::time::Duration::from_secs(15))
+        .build()
+        .map_err(|e| Error::Unreachable {
+            url: base_url.to_string(),
+            reason: e.to_string(),
+        })?;
+    probe_with(&client, base_url, api_key).await
+}
+
+/// [`probe`] with a shared client.
+pub async fn probe_with(
+    client: &reqwest::Client,
+    base_url: &str,
+    api_key: Option<&str>,
+) -> Result<Vec<String>, Error> {
+    let cfg = LlmConfig {
+        base_url: base_url.to_string(),
+        model: String::new(),
+        api_key: None,
+        api_key_env: None,
+        temperature: 0.0,
+        samples: 1,
+        max_output_tokens: 1,
+        timeout_secs: 15,
+        json_schema: true,
+        send_images: true,
+        notes: None,
+    };
+    let url = cfg.models_url();
+    let mut req = client.get(&url);
+    if let Some(key) = api_key.filter(|k| !k.trim().is_empty()) {
+        req = req.bearer_auth(key);
+    }
+    let resp = req.send().await.map_err(|e| Error::Unreachable {
+        url: url.clone(),
+        reason: e.to_string(),
+    })?;
+    let status = resp.status();
+    let body = resp.text().await.map_err(|e| Error::Unreachable {
+        url: url.clone(),
+        reason: e.to_string(),
+    })?;
+    if !status.is_success() {
+        return Err(Error::Status {
+            status: status.as_u16(),
+            url,
+            body: trim(&body),
+        });
+    }
+    let parsed: Value = serde_json::from_str(&body).map_err(|e| Error::NotJson {
+        detail: format!("{e}: {}", trim(&body)),
+    })?;
+    let mut ids: Vec<String> = parsed
+        .get("data")
+        .and_then(Value::as_array)
+        .or_else(|| parsed.get("models").and_then(Value::as_array))
+        .map(|items| {
+            items
+                .iter()
+                .filter_map(|m| {
+                    m.get("id")
+                        .and_then(Value::as_str)
+                        .or_else(|| m.as_str())
+                        .map(str::to_string)
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    ids.sort();
+    ids.dedup();
+    Ok(ids)
+}
+
+/// Whether `model` is offered by an endpoint that answered.
+#[must_use]
+pub fn offers(models: &[String], model: &str) -> bool {
+    let want = model.trim();
+    models.iter().any(|m| {
+        m == want
+            // Ollama tags (`qwen2.5-vl:7b`) and llama.cpp basenames
+            // (`qwen2.5-vl-7b-instruct-q4`) refer to the same thing.
+            || m.trim_end_matches(":latest") == want
+            || m.replace(':', "-") == want.replace(':', "-")
+            || want.split(':').next().is_some_and(|base| m.starts_with(base))
+    })
 }
 
 /// Pull the assistant's text out of a Responses-API reply.
@@ -670,6 +777,34 @@ mod tests {
         c.timeout_secs = 5;
         let api = ResponsesApi::new(c);
         let err = api.complete(&json!({})).await.unwrap_err();
+        assert!(matches!(err, Error::Unreachable { .. }), "{err}");
+        assert!(err.to_string().contains("127.0.0.1:1"), "{err}");
+    }
+
+    #[test]
+    fn model_matching_is_forgiving_but_not_gullible() {
+        let models = vec![
+            "qwen2.5-vl:7b".to_string(),
+            "llama3.2-vision:11b".to_string(),
+            "minicpm-latest".to_string(),
+        ];
+        assert!(offers(&models, "qwen2.5-vl:7b"));
+        assert!(offers(&models, "  qwen2.5-vl:7b  "), "whitespace");
+        assert!(
+            offers(&models, "qwen2.5-vl"),
+            "prefix counts: users omit the tag"
+        );
+        assert!(offers(&models, "llama3.2-vision"), "and so here");
+        assert!(!offers(&models, "gpt-4o"), "but not anything at all");
+        assert!(
+            !offers(&[], "qwen2.5-vl:7b"),
+            "an empty list offers nothing"
+        );
+    }
+
+    #[tokio::test]
+    async fn probing_a_dead_endpoint_says_so_rather_than_hanging() {
+        let err = probe("http://127.0.0.1:1/v1", None).await.unwrap_err();
         assert!(matches!(err, Error::Unreachable { .. }), "{err}");
         assert!(err.to_string().contains("127.0.0.1:1"), "{err}");
     }

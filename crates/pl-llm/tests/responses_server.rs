@@ -233,6 +233,24 @@ async fn samples_are_sequential_and_each_one_is_counted() {
 }
 
 #[tokio::test]
+async fn probe_lists_models_and_tells_you_if_yours_is_one_of_them() {
+    let server = Server::default();
+    let base = spawn(server).await;
+    let models = pl_llm::probe(&base, Some("sk-abc123"))
+        .await
+        .expect("answers");
+    assert_eq!(models, vec!["qwen2.5-vl:7b".to_string()]);
+    assert!(pl_llm::offers(&models, "qwen2.5-vl:7b"));
+    assert!(
+        !pl_llm::offers(&models, "gpt-4o"),
+        "a typo is caught here, not in a diagnosis"
+    );
+    // A base URL with no /v1 still reaches the same place.
+    let bare = base.trim_end_matches("/v1").to_string();
+    assert_eq!(pl_llm::probe(&bare, None).await.unwrap(), models);
+}
+
+#[tokio::test]
 async fn the_models_endpoint_the_doctor_uses_answers() {
     let server = Server::default();
     let base = spawn(server).await;

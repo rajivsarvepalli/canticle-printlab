@@ -5,7 +5,7 @@
 //! what `serve` will use: same file, same environment overrides, same secrets.
 
 use crate::{flag, outln};
-use pl_config::Config;
+use pl_config::{Config, Registry};
 use pl_web::{App, Backend as _, Live};
 use std::io::Read;
 
@@ -31,21 +31,7 @@ pub fn config_from_args(args: &[String]) -> Result<Config, String> {
         }
         return Config::load(std::path::Path::new(&path)).map_err(|e| e.to_string());
     }
-    let candidates: Vec<std::path::PathBuf> = ["PRINTLAB_CONFIG"]
-        .iter()
-        .filter_map(|k| std::env::var(k).ok())
-        .map(std::path::PathBuf::from)
-        .chain(
-            ["config/printlab.json", "printlab.json"]
-                .iter()
-                .map(std::path::PathBuf::from),
-        )
-        .chain(
-            std::env::var("HOME")
-                .ok()
-                .map(|h| std::path::PathBuf::from(h).join(".config/printlab/printlab.json")),
-        )
-        .collect();
+    let candidates = config_candidates();
     if let Some(path) = candidates.iter().find(|p| p.exists()) {
         eprintln!("config: {}", path.display());
         return Config::load(path).map_err(|e| e.to_string());
@@ -61,16 +47,78 @@ pub fn config_from_args(args: &[String]) -> Result<Config, String> {
     Config::from_env().map_err(|e| e.to_string())
 }
 
+/// Where a config file may live, in the order it is tried.
+fn config_candidates() -> Vec<std::path::PathBuf> {
+    ["PRINTLAB_CONFIG"]
+        .iter()
+        .filter_map(|k| std::env::var(k).ok())
+        .map(std::path::PathBuf::from)
+        .chain(
+            ["config/printlab.json", "printlab.json"]
+                .iter()
+                .map(std::path::PathBuf::from),
+        )
+        .chain(
+            std::env::var("HOME")
+                .ok()
+                .map(|h| std::path::PathBuf::from(h).join(".config/printlab/printlab.json")),
+        )
+        .collect()
+}
+
+/// The config file to read: `--config PATH`, then `$PRINTLAB_CONFIG`, then the
+/// usual places. `Some` even when the path does not exist, so `Registry` can
+/// report provenance against the file it was pointed at.
+fn config_path(args: &[String]) -> Result<Option<std::path::PathBuf>, String> {
+    if let Some(path) = flag(args, "--config") {
+        if path == "-" {
+            return Ok(None);
+        }
+        let p = std::path::PathBuf::from(&path);
+        // An explicit `--config` that does not exist is an error, not a hint:
+        // silently falling back to the environment is how a typo'd mount in a
+        // compose file becomes "why is it talking to the wrong printer".
+        if !p.exists() {
+            return Err(format!("no config file at {}", p.display()));
+        }
+        return Ok(Some(p));
+    }
+    Ok(config_candidates().into_iter().find(|p| p.exists()))
+}
+
+/// The config file plus the console's overlay, resolved the same way for every
+/// command that can change them.
+fn registry_from_args(args: &[String]) -> Result<Registry, String> {
+    let file = config_path(args)?;
+    let overlay = std::env::var("PRINTLAB_SETTINGS")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|_| std::path::PathBuf::from("data/settings.json"));
+    if let Some(p) = &file {
+        eprintln!("config: {}", p.display());
+    }
+    eprintln!(
+        "saved settings (from the web console): {}",
+        if overlay.exists() {
+            overlay.display().to_string()
+        } else {
+            format!("{} (none yet)", overlay.display())
+        }
+    );
+    Registry::load(file.as_deref(), &overlay, |k| std::env::var(k).ok()).map_err(|e| e.to_string())
+}
+
 /// Bind the web service and serve until interrupted.
 pub fn serve_cmd(args: &[String]) -> Result<(), String> {
-    let mut cfg = config_from_args(args)?;
+    let mut reg = registry_from_args(args)?;
+    let mut cfg = reg.config.clone();
     if let Some(bind) = flag(args, "--bind") {
         cfg.web.bind = bind;
     }
     if let Some(model) = flag(args, "--model") {
         cfg.llm.model = model;
-        cfg.validate().map_err(|e| e.to_string())?;
     }
+    cfg.validate().map_err(|e| e.to_string())?;
+    reg.config = cfg.clone();
     init_tracing();
     // Log the resolved config on startup, because "which printer was that
     // again?" should never require reading a file inside a container.
@@ -89,6 +137,12 @@ pub fn serve_cmd(args: &[String]) -> Result<(), String> {
     if cfg.llm.api_key.is_none() {
         outln!("  note: no llm api key configured (fine for llama.cpp, not for a gateway)");
     }
+    if reg.has_saved() {
+        outln!(
+            "  note: settings saved from the console override the file and the environment ({}); clear them in Settings",
+            reg.overlay_display()
+        );
+    }
 
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
@@ -96,7 +150,7 @@ pub fn serve_cmd(args: &[String]) -> Result<(), String> {
         .map_err(|e| format!("runtime: {e}"))?;
     runtime
         .block_on(async {
-            let app = App::new(Live::new(cfg.clone()));
+            let app = App::new(Live::new(reg));
             if let Err(e) = pl_web::serve(app).await {
                 eprintln!("error: bind {}: {e}", cfg.web.bind);
                 return Err(());
@@ -108,7 +162,9 @@ pub fn serve_cmd(args: &[String]) -> Result<(), String> {
 
 /// Ask every printer and the model endpoint what they think of each other.
 pub fn doctor_cmd(args: &[String]) -> Result<(), String> {
-    let cfg = config_from_args(args)?;
+    let reg = registry_from_args(args)?;
+    let cfg = reg.config.clone();
+    let provenance = reg.provenance();
     init_tracing();
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
@@ -117,10 +173,34 @@ pub fn doctor_cmd(args: &[String]) -> Result<(), String> {
     runtime.block_on(async move {
         outln!("{cfg}");
         outln!();
-        let live = Live::new(cfg.clone());
+        // Where each non-default value came from. In a container this is the
+        // answer to "I edited the compose file and nothing happened": settings
+        // saved from the console win over both, and this says so explicitly.
+        let shown: Vec<String> = provenance
+            .as_object()
+            .into_iter()
+            .flat_map(|m| m.iter())
+            .filter(|(_, v)| v.as_str() != Some("default"))
+            .map(|(k, v)| format!("{k}={}", v.as_str().unwrap_or("?")))
+            .collect();
+        if !shown.is_empty() {
+            outln!("  sources: {}", shown.join(", "));
+            outln!();
+        }
+        let live = Live::new(reg);
         let mut bad = 0usize;
         for p in &cfg.printers {
-            let h = pl_printers::health(&moonraker(&live), p).await;
+            let h = live
+                .health_one(&p.name)
+                .await
+                .unwrap_or_else(|e| pl_printers::Health {
+                    name: p.name.clone(),
+                    label: p.display().to_string(),
+                    moonraker: false,
+                    klippy_state: "unknown".into(),
+                    failed_components: vec![],
+                    problem: Some(e.to_string()),
+                });
             let mark = if h.ok() { "ok  " } else { "FAIL" };
             if !h.ok() {
                 bad += 1;
@@ -148,7 +228,7 @@ pub fn doctor_cmd(args: &[String]) -> Result<(), String> {
                             .collect()
                     })
                     .unwrap_or_default();
-                let have = ids.iter().any(|id| id == &cfg.llm.model);
+                let have = pl_llm::offers(&ids, &cfg.llm.model);
                 outln!(
                     "  [{}] llm {} at {}",
                     if have { "ok  " } else { "WARN" },
@@ -243,11 +323,6 @@ pub fn ping_cmd(args: &[String]) -> Result<(), String> {
         );
         Ok(())
     })
-}
-
-/// The shared transport inside a `Live` backend.
-fn moonraker(live: &Live) -> pl_printers::Http {
-    live.moonraker.clone()
 }
 
 /// One-line env-filter subscriber, defaulting to `info` unless `RUST_LOG` says

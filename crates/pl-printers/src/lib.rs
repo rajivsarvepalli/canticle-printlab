@@ -143,6 +143,12 @@ impl Http {
                 .unwrap_or_default(),
         }
     }
+
+    /// Share an existing client instead of building one per transport.
+    #[must_use]
+    pub fn with_client(client: reqwest::Client) -> Self {
+        Self { client }
+    }
 }
 
 impl Moonraker for Http {
@@ -728,6 +734,202 @@ pub fn encode_path(path: &str) -> String {
     out
 }
 
+/// One finished (or running, or dead) job from Moonraker's history.
+///
+/// This is what turns "which print are these photos from?" into a choice instead
+/// of a filename the user has to remember. Only the history knows that a print
+/// ran six hours, failed at 82%, and used 214 mm of filament — all of it
+/// evidence, none of it visible in a photograph.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PrintJob {
+    /// Moonraker's job id.
+    pub job_id: String,
+    /// Path relative to `gcodes/`.
+    pub filename: String,
+    /// `completed`, `cancelled`, `error`, `in_progress`, `pending`.
+    pub status: String,
+    /// Whether the G-code still exists. False after a cleanup, in which case the
+    /// context is still useful but the file cannot be analyzed.
+    #[serde(default)]
+    pub exists: bool,
+    /// Unix seconds.
+    #[serde(default)]
+    pub start_time: f64,
+    /// Unix seconds; 0 while still running.
+    #[serde(default)]
+    pub end_time: f64,
+    /// Print-only duration, seconds.
+    #[serde(default)]
+    pub print_duration: f64,
+    /// Including pauses and heat-up, seconds.
+    #[serde(default)]
+    pub total_duration: f64,
+    /// Filament advanced, mm.
+    #[serde(default)]
+    pub filament_mm: f64,
+    /// Layer height from the file's metadata, mm.
+    #[serde(default)]
+    pub layer_height: f64,
+    /// First-layer height, mm.
+    #[serde(default)]
+    pub first_layer_height: f64,
+    /// Layer count, when the slicer wrote it.
+    #[serde(default)]
+    pub layer_count: f64,
+    /// Part height, mm.
+    #[serde(default)]
+    pub object_height: f64,
+    /// Klipper's failure text, when the status is `error`.
+    #[serde(default)]
+    pub message: Option<String>,
+}
+
+impl PrintJob {
+    /// When it finished, or started: what a "most recent" list sorts on.
+    #[must_use]
+    pub fn when(&self) -> f64 {
+        if self.end_time > 0.0 {
+            self.end_time
+        } else {
+            self.start_time
+        }
+    }
+
+    /// Whether the G-code behind this job can still be fetched and parsed.
+    #[must_use]
+    pub fn analysable(&self) -> bool {
+        self.exists && self.filename.ends_with(".gcode")
+    }
+}
+
+/// A page of job history.
+#[derive(Debug, Clone, Serialize)]
+pub struct HistoryPage {
+    /// Jobs the printer has recorded, for "load more".
+    pub total: usize,
+    /// How many this call skipped, echoed back as the client's cursor.
+    pub offset: usize,
+    /// Newest first.
+    pub jobs: Vec<PrintJob>,
+}
+
+/// Most recent Moonraker error text in a history reply, if it carried one.
+fn job_message(job: &Value) -> Option<String> {
+    ["message", "error_message"]
+        .iter()
+        .find_map(|k| job.get(*k).and_then(Value::as_str))
+        .map(str::to_string)
+}
+
+/// Recent print history, newest first.
+///
+/// Ordered by `start_time`, not `status`, because the question is "what did I
+/// print last".
+pub async fn history<M: Moonraker>(
+    m: &M,
+    printer: &Printer,
+    limit: usize,
+    offset: usize,
+) -> Result<HistoryPage, Error> {
+    let limit = limit.clamp(1, 50);
+    let path = format!(
+        "/server/history/jobs?limit={limit}&offset={offset}&order_by=start_time&order_dir=desc"
+    );
+    let envelope = m.get_json(printer, &path).await?;
+    let result = envelope.get("result").cloned().unwrap_or(Value::Null);
+    let total = result.get("count").and_then(Value::as_u64).unwrap_or(0) as usize;
+    let jobs = result
+        .get("jobs")
+        .and_then(Value::as_array)
+        .map(|items| {
+            items
+                .iter()
+                .filter_map(|j| {
+                    let mut job = serde_json::from_value::<PrintJob>(j.clone()).ok()?;
+                    // The interesting numbers live under `metadata` and are only
+                    // present for files the slicer labelled.
+                    if let Some(md) = j.get("metadata") {
+                        let read = |dst: &mut f64, key: &str| {
+                            if *dst == 0.0 {
+                                if let Some(v) = md.get(key).and_then(Value::as_f64) {
+                                    *dst = v;
+                                }
+                            }
+                        };
+                        read(&mut job.layer_height, "layer_height");
+                        read(&mut job.first_layer_height, "first_layer_height");
+                        read(&mut job.object_height, "object_height");
+                        read(&mut job.layer_count, "layer_count");
+                    }
+                    job.message = job_message(j);
+                    Some(job)
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    Ok(HistoryPage {
+        total,
+        offset,
+        jobs,
+    })
+}
+
+/// Recent jobs whose filename contains `needle`, case-insensitively.
+///
+/// Moonraker's history endpoint has no name filter, so this pages through the
+/// most recent `max` jobs and filters here. The bound is the point: searching a
+/// five-year archive for a substring nobody quite remembers is not worth 40
+/// round trips.
+pub async fn search_history<M: Moonraker>(
+    m: &M,
+    printer: &Printer,
+    needle: &str,
+    max: usize,
+) -> Result<Vec<PrintJob>, Error> {
+    let needle = needle.trim().to_lowercase();
+    if needle.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut out = Vec::new();
+    let mut offset = 0usize;
+    while offset < max {
+        let page = history(m, printer, 50, offset).await?;
+        if page.jobs.is_empty() {
+            break;
+        }
+        out.extend(
+            page.jobs
+                .iter()
+                .filter(|j| j.filename.to_lowercase().contains(&needle))
+                .cloned(),
+        );
+        offset += 50;
+        if offset >= page.total {
+            break;
+        }
+    }
+    Ok(out)
+}
+
+/// A printer that is not in the config yet, for settings' "test before you save".
+#[must_use]
+pub fn scratch_printer(url: &str, api_key: Option<String>) -> Printer {
+    Printer {
+        name: "probe".into(),
+        label: Some("connection test".into()),
+        url: pl_config::normalize_printer_url(url),
+        api_key,
+        api_key_env: None,
+        gcodes_root: String::new(),
+        nozzle_mm: 0.4,
+        layer_height_mm: 0.2,
+        filament_diameter_mm: 1.75,
+        max_volumetric_speed_mm3_s: None,
+        flow_ceiling_curve: Vec::new(),
+        allow_print_start: false,
+    }
+}
+
 /// Refuse a write unless the operator opted this printer in.
 pub fn guard_write(printer: &Printer, what: &str) -> Result<(), Error> {
     if printer.allow_print_start {
@@ -960,6 +1162,48 @@ mod tests {
             !degraded.ok(),
             "a failed component is a problem worth showing"
         );
+    }
+
+    #[test]
+    fn history_entries_survive_partial_metadata() {
+        let job: PrintJob = serde_json::from_value(json!({
+            "job_id": "job_1", "filename": "a/b.gcode", "status": "error",
+            "exists": true, "end_time": 0.0, "start_time": 10.0,
+            "print_duration": 300.0, "filament_used": 214.0,
+            "message": "Move out of range", "metadata": {"layer_height": 0.2}
+        }))
+        .expect("moonraker's own shape must parse");
+        assert_eq!(job.status, "error");
+        assert_eq!(job.when(), 10.0, "no end time falls back to start");
+        assert_eq!(job.filament_mm, 0.0, "filament_used is a different key");
+        assert!(job.analysable());
+        assert_eq!(
+            job_message(&json!({"message": "Move out of range"})).as_deref(),
+            Some("Move out of range")
+        );
+    }
+
+    #[test]
+    fn a_deleted_file_is_context_but_not_evidence() {
+        let mut job: PrintJob = serde_json::from_value(json!({
+            "job_id": "j", "filename": "gone.gcode", "status": "completed", "exists": false
+        }))
+        .unwrap();
+        assert!(!job.analysable(), "no file to download");
+        job.filename = "photo.jpg".into();
+        assert!(!job.analysable(), "history can hold non-gcode entries");
+        job.filename = "still.gcode".into();
+        job.exists = true;
+        assert!(job.analysable());
+    }
+
+    #[test]
+    fn the_probe_printer_gets_a_sane_url() {
+        let p = scratch_printer("192.168.1.77", Some("k".into()));
+        assert_eq!(p.url, "http://192.168.1.77:7125");
+        assert_eq!(p.name, "probe");
+        assert!(!p.allow_print_start, "a probe must never be able to print");
+        assert_eq!(scratch_printer("http://h:7126", None).url, "http://h:7126");
     }
 
     // The network half is exercised through the stub in pl-web's and

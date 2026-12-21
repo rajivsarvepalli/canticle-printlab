@@ -23,6 +23,8 @@ thiserror.workspace = true
 time.workspace = true
 
 [dev-dependencies]
+pl-gcode.workspace = true
+pl-printers.workspace = true
 tokio.workspace = true
 
 [lints]

@@ -26,11 +26,16 @@ result.
 One line from `DESIGN.md` still governs everything here: **the model is the
 scientist, not the microscope.**
 
+There is a second way in, which is the one most people will use: the **console**
+(`settings` in the header). Model endpoint, API key, and the list of printers can
+all be set from the browser, tested there, and saved there — no file editing, no
+container restart. See [§4a](#4a-configuring-it-from-the-browser).
+
 ```
   browser                    printlab                     model server
   --------                   --------                     ------------
-  pick printer  ────────▶  Moonraker /server/files/gcodes
-  pick file     ────────▶  Moonraker /server/files/gcodes/<file>   (download)
+  pick printer  ────────▶  Moonraker /server/history/jobs        (which print?)
+  pick print    ────────▶  Moonraker /server/files/gcodes/<file>   (download)
   photos        ────────▶  Moonraker /printer/objects/query        (real config)
   notes         ────────▶  pl-gcode: features + volumetric flow
                            pl-orca:  the setting catalog     ────▶  POST /v1/responses
@@ -46,6 +51,7 @@ scientist, not the microscope.**
 | System instructions | ~14 KB | the rules, the fault graph, the 56-setting catalog |
 | Live Klipper state | < 2 KB | `configfile` sections that explain a defect: `[extruder] pressure_advance`, `[printer] max_accel`, nozzle diameter, shaper — plus current temperatures |
 | File digest | < 2 KB | layers, height, filament, est. minutes, retractions, median travel, worst 8 layers with byte offsets, the volumetric-flow verdict, runtime overrides |
+| The job you picked | < 300 B | status, how long it ran, layers, filament used, and Klipper's own failure text when there was one |
 | Operator notes | your text | timing and conditions; "started after the filament change" is evidence no photo holds |
 | Photos | your photos | skipped entirely if `llm.send_images` is false |
 
@@ -128,6 +134,40 @@ whether the model endpoint lists the model id you configured; and how big the
 prompt would be. Run it before blaming a diagnosis for a typo'd URL — that is
 what it exists for.
 
+### 4a. Configuring it from the browser
+
+The header's **settings** button opens the console:
+
+- **Model endpoint** — base URL (the exact `/responses` URL is echoed under the
+  field as you type), model id, API key, samples, temperature, timeout, whether
+  to attach photos, whether to ask for a JSON schema, and fleet notes that are
+  appended to the system prompt. **Test connection** hits `GET /models` on whatever
+  you typed — free, instant, and it tells you whether your model id actually
+  exists there *before* you spend a diagnosis finding out. The models it lists
+  become the dropdown for the id field.
+- **Printers** — add, edit, remove. Each row has its own **test**, which reports
+  Klipper's state and how many G-code files it can see, so a typo is caught here
+  rather than in a diagnosis. Per-printer Moonraker API keys are supported, and
+  `allow_print_start` is a checkbox that is off by default.
+
+Precedence, highest first: **saved settings → environment → config file →
+defaults**. Everything in the page shows where a value came from
+(`llm.model: saved in settings`, `web.bind: environment`), because the answer to
+"I edited the compose file and nothing happened" is usually *the console won*, and
+the fix is the **reset to file + env** button.
+
+Saved settings live in `data/settings.json` (path: `overlay_path` in
+`/api/settings`, override with `PRINTLAB_SETTINGS`), written **mode 0600** with a
+comment saying what the file is. Your model API key is stored there so it survives
+a restart, and it is never returned by any read endpoint — the UI sees
+`api_key_set: true` and nothing else. Writes are temp-file-then-rename, and a
+patch that would leave an invalid config is refused with the field named, leaving
+the running configuration untouched.
+
+Mobile: one column, 16 px inputs (iOS zooms a smaller field on focus), 44 px tap
+targets, a sticky Diagnose bar, `capture` so the camera is a first-class option,
+and paste-from-clipboard for photos. The result panel scrolls into view after a run.
+
 ### Without Docker
 
 ```sh
@@ -168,14 +208,23 @@ Config precedence is **environment > file**, and a secret referenced by
 | `/api/config` | GET | printers, model, limits — secrets removed |
 | `/api/printers` | GET | health of every printer, with `ok` resolved |
 | `/api/printers/{name}/files?q=` | GET | G-code listing, newest first, up to 300 |
+| `/api/printers/{name}/history?limit=&offset=&q=` | GET | recent print jobs, newest first; default `limit=5`, `q` searches the last 200 |
+| `/api/settings` | GET | the effective config, redacted, with provenance per field |
+| `/api/settings` | PUT/POST | save console changes and apply them immediately |
+| `/api/settings/reset` | POST | delete the overlay, fall back to file + environment |
+| `/api/settings/test/printer` | POST | probe `{url, api_key}` without saving it |
+| `/api/settings/test/llm` | POST | probe `{base_url, api_key, model}`: does it answer, does it have that model |
 | `/api/printers/{name}/start` | POST | start a job; 403 unless that printer opted in |
-| `/api/diagnose` | POST | JSON: `{printer, filename, notes, images[], gcode?}` → report |
+| `/api/diagnose` | POST | JSON: `{printer, filename, notes, images[], source?, gcode?}` → report |
 | `/api/diagnose/upload` | POST | multipart: `printer`, `filename`, `notes`, `gcode`, `images` |
 | `/api/catalog` | GET | the setting catalog the model may name, as JSON |
 | `/api/doctor` | GET | wiring report: printers, model, prompt size |
 
 `gcode` on either diagnose route takes a program as text, so a Klipper macro or a
-shell script can ask a question with no printer involved.
+shell script can ask a question with no printer involved. `source` carries the job
+the photos came from (as returned by the history route) and becomes a labelled
+evidence section — including Klipper's own failure text, which the prompt tells the
+model outranks its reading of a photograph.
 
 From a shell:
 

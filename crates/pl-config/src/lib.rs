@@ -16,10 +16,14 @@
 //! takes a `&Printer`, so a typo fails at load with a message, not as an
 //! unexplained connection error at 2 a.m. mid-diagnosis.
 
+pub mod settings;
+
 use serde::{Deserialize, Serialize};
 use std::fmt;
 use std::path::Path;
 use thiserror::Error;
+
+pub use settings::{LlmPatch, Overlay, Registry, Source};
 
 /// Anything wrong with the configuration, or with the environment overlaid on it.
 #[derive(Debug, Error)]
@@ -320,11 +324,20 @@ impl Config {
         })
     }
 
-    /// A working config from the environment alone, for `docker run` with no
+    /// A working config from the process environment alone.
+    pub fn from_env() -> Result<Self, Error> {
+        Self::from_env_with(|k| std::env::var(k).ok())
+    }
+
+    /// A working config from an injected environment, for `docker run` with no
     /// mounted file. Requires `PRINTLAB_PRINTERS` and `PRINTLAB_LLM_BASE_URL`;
     /// that is the honest minimum for a service that has to talk to something.
-    pub fn from_env() -> Result<Self, Error> {
-        let get = |k: &str| std::env::var(k).ok().filter(|v| !v.trim().is_empty());
+    ///
+    /// The getter is a parameter rather than `std::env::var` because the runtime
+    /// settings layer (`Registry`) resolves the same precedence from values
+    /// captured at startup, and a test must be able to drive both.
+    pub fn from_env_with<G: Fn(&str) -> Option<String>>(get: G) -> Result<Self, Error> {
+        let get = |k: &str| get(k).filter(|v| !v.trim().is_empty());
         let printers = get("PRINTLAB_PRINTERS").ok_or_else(|| {
             Error::Invalid(
                 "no config file and PRINTLAB_PRINTERS is unset; give one of the two".into(),

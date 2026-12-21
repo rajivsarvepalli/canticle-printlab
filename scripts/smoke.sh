@@ -70,6 +70,11 @@ done
 echo "  $(grep -o '\$("[a-z-]*")' crates/pl-web/static/app.js | sort -u | wc -l | tr -d ' ') element ids resolve"
 
 echo "serve: the service answers over a real socket"
+# The overlay path must be set before the server starts: the registry resolves it
+# once at load, which is exactly what a container does.
+SETTINGS=/tmp/printlab-settings-$$.json
+rm -f "$SETTINGS"
+export PRINTLAB_SETTINGS="$SETTINGS"
 export PRINTLAB_PRINTERS="smoke=http://127.0.0.1:1" \
        PRINTLAB_LLM_BASE_URL="http://127.0.0.1:1/v1" \
        PRINTLAB_MODEL="smoke-vl" \
@@ -90,11 +95,48 @@ curl -fsS "http://127.0.0.1:${PORT}/app.js" | grep -q 'api/diagnose'
 curl -fsS "http://127.0.0.1:${PORT}/style.css" | grep -q -- '--accent'
 curl -fsS "http://127.0.0.1:${PORT}/api/config" | grep -q '"model":"smoke-vl"'
 curl -fsS "http://127.0.0.1:${PORT}/api/config" | grep -q '"recording":null'
-for route in /api/config /api/doctor; do
+for route in /api/config /api/settings /api/doctor; do
     if curl -fsS "http://127.0.0.1:${PORT}${route}" | grep -q 'sk-smoke-secret'; then
         echo "  FAIL: ${route} leaked the model api key"; exit 1
     fi
 done
+curl -fsS "http://127.0.0.1:${PORT}/" | grep -q 'id="view-settings"'
+curl -fsS "http://127.0.0.1:${PORT}/" | grep -q 'id="printer-list"'
+curl -fsS "http://127.0.0.1:${PORT}/" | grep -q 'id="prints"'
+
+echo "console: settings saved from the browser take effect without a restart"
+body=$(printf '{"printers":[{"name":"second","label":"Second","url":"http://127.0.0.1:2","nozzle_mm":0.6,"max_volumetric_speed_mm3_s":18}],"llm":{"base_url":"http://127.0.0.1:1/v1","model":"saved-by-ui","api_key":"sk-saved","samples":5}}')
+curl -fsS -X POST "http://127.0.0.1:${PORT}/api/settings" -H 'content-type: application/json'     -d "$body" | grep -q '"has_saved_settings":true'
+curl -fsS "http://127.0.0.1:${PORT}/api/config" | grep -q '"model":"saved-by-ui"'
+curl -fsS "http://127.0.0.1:${PORT}/api/config" | grep -q '"label":"Second"'
+if curl -fsS "http://127.0.0.1:${PORT}/api/settings" | grep -q 'sk-saved'; then
+    echo "  FAIL: a saved key came back over HTTP"; exit 1
+fi
+[ -f "$SETTINGS" ] || { echo "  FAIL: the overlay was not written"; exit 1; }
+perms=$(stat -f '%Lp' "$SETTINGS" 2>/dev/null || stat -c '%a' "$SETTINGS")
+[ "$perms" = "600" ] || { echo "  FAIL: settings file is mode $perms, want 600"; exit 1; }
+# A rejected save must leave the running config alone.
+code=$(curl -s -o /dev/null -w '%{http_code}' -X POST "http://127.0.0.1:${PORT}/api/settings" \
+    -H 'content-type: application/json' -d '{"llm":{"samples":99}}')
+[ "$code" = "400" ] || { echo "  FAIL: 99 samples -> $code"; exit 1; }
+curl -fsS "http://127.0.0.1:${PORT}/api/config" | grep -q '"model":"saved-by-ui"'
+curl -fsS -X POST "http://127.0.0.1:${PORT}/api/settings/reset" | grep -q '"has_saved_settings":false'
+curl -fsS "http://127.0.0.1:${PORT}/api/config" | grep -q '"model":"smoke-vl"'
+[ ! -f "$SETTINGS" ] || { echo "  FAIL: reset left the overlay behind"; exit 1; }
+trap 'kill $SERVER 2>/dev/null || true; rm -f "$SETTINGS" /tmp/printlab-history.out' EXIT
+
+echo "console: connection tests and print history report honestly"
+curl -fsS -X POST "http://127.0.0.1:${PORT}/api/settings/test/printer" \
+    -H 'content-type: application/json' -d '{"url":"not a url"}' | grep -q '"ok":false'
+curl -fsS -X POST "http://127.0.0.1:${PORT}/api/settings/test/llm" \
+    -H 'content-type: application/json' -d '{"base_url":"http://127.0.0.1:1/v1","model":"x"}' | grep -q '"ok":false'
+# "smoke" is the env printer, permanently unreachable: the point is that the
+# history endpoint is the documented Moonraker route and a dead printer is a 502.
+code=$(curl -s -o /tmp/printlab-history.out -w '%{http_code}' \
+    "http://127.0.0.1:${PORT}/api/printers/smoke/history?limit=5")
+[ "$code" = "502" ] || { echo "  FAIL: history of an unreachable printer -> $code"; exit 1; }
+grep -q 'server/history/jobs' /tmp/printlab-history.out \
+    || { echo "  FAIL: the history URL is not the documented one"; exit 1; }
 
 echo "serve: bad input is refused before a model call"
 code=$(curl -s -o /dev/null -w '%{http_code}' -X POST "http://127.0.0.1:${PORT}/api/diagnose" \

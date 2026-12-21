@@ -2,7 +2,8 @@
 <html lang="en">
   <head>
     <meta charset="utf-8" />
-    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+    <meta name="theme-color" content="#10131a" />
     <title>printlab — what to change in OrcaSlicer</title>
     <meta
       name="description"
@@ -17,75 +18,245 @@
   <body>
     <header>
       <div class="brand">
-        <span class="mark">▚</span>
+        <span class="mark" aria-hidden="true">▚</span>
         <h1>printlab</h1>
-        <span class="tag">photos + the file that failed → what to change in OrcaSlicer</span>
+        <span class="tag">photos + the print that failed → what to change in OrcaSlicer</span>
       </div>
       <div class="head-right">
         <span id="model" class="chip" title="configured model endpoint">…</span>
-        <a id="doctor-link" class="chip link" href="/api/doctor" target="_blank" rel="noreferrer"
-          >doctor</a
-        >
+        <button id="nav-settings" class="chip btn" type="button" aria-pressed="false">
+          settings
+        </button>
       </div>
     </header>
 
-    <nav id="printers" class="pills" aria-label="printers"></nav>
+    <!-- printer selector: a searchable dropdown, because fleets outgrow pills -->
+    <nav class="selector" aria-label="printer">
+      <div class="combo" id="printer-combo">
+        <button
+          id="printer-button"
+          class="combo-btn"
+          type="button"
+          aria-haspopup="listbox"
+          aria-expanded="false"
+          aria-controls="printer-list"
+        >
+          <span id="printer-dot" class="dot unknown"></span>
+          <span id="printer-name" class="combo-label">no printer selected</span>
+          <span id="printer-state" class="combo-sub"></span>
+          <span class="caret" aria-hidden="true">▾</span>
+        </button>
+        <div id="printer-panel" class="combo-panel" hidden>
+          <input
+            id="printer-search"
+            class="combo-search"
+            type="search"
+            placeholder="filter printers…"
+            autocomplete="off"
+            aria-label="filter printers"
+          />
+          <ul id="printer-list" class="combo-list" role="listbox" aria-label="printers"></ul>
+        </div>
+      </div>
+      <span id="printer-hint" class="hint inline"></span>
+    </nav>
 
     <main>
-      <section class="col">
-        <h2><span class="num">1</span> The file that failed</h2>
-        <p class="hint">
-          Read off the printer through Moonraker, then measured here. The model
-          never sees the G-code — only a few kilobytes of numbers derived from it.
-        </p>
-        <input
-          id="file-search"
-          class="search"
-          type="search"
-          placeholder="filter files…"
-          autocomplete="off"
-        />
-        <ul id="files" class="files" aria-live="polite">
-          <li class="empty">loading…</li>
-        </ul>
-        <button id="refresh" class="ghost" type="button">rescan</button>
-      </section>
-
-      <section class="col">
-        <h2><span class="num">2</span> What it looks like</h2>
-        <p class="hint">
-          Best shots: the defect close up, the whole part on the bed, and a side
-          view of the layer band where it started.
-        </p>
-        <label id="drop" class="drop" for="picker">
-          <input id="picker" type="file" accept="image/*" multiple hidden />
-          <span id="drop-text">drop photos here, or click to choose</span>
-        </label>
-        <ul id="thumbs" class="thumbs"></ul>
-
-        <h2><span class="num">3</span> What you noticed</h2>
-        <textarea
-          id="notes"
-          rows="4"
-          placeholder="e.g. started on layer 210 after the filament change; left wall only; PETG, dried 6h ago"
-        ></textarea>
-
-        <div class="go">
-          <button id="diagnose" type="button" disabled>Diagnose</button>
-          <span id="status" class="status" aria-live="polite"></span>
-        </div>
-      </section>
-
-      <section class="col wide">
-        <h2><span class="num">4</span> What to change</h2>
-        <div id="result" class="result">
-          <p class="placeholder">
-            Nothing yet. Recommendations are checked against the real OrcaSlicer
-            catalog — a setting the model invents is dropped and listed under
-            “not usable”, never quietly applied.
+      <!-- ---------------------------------------------------------------- -->
+      <!-- diagnose                                                         -->
+      <!-- ---------------------------------------------------------------- -->
+      <div id="view-diagnose" class="cols">
+        <section class="col">
+          <h2><span class="num">1</span> Which print is this?</h2>
+          <p class="hint">
+            From the printer's own history — status, how long it ran, and what
+            Klipper said when it died. That is evidence a photograph does not hold.
           </p>
-        </div>
-      </section>
+          <input
+            id="print-search"
+            class="search"
+            type="search"
+            placeholder="search older prints…"
+            autocomplete="off"
+          />
+          <ul id="prints" class="prints" aria-live="polite">
+            <li class="empty">loading…</li>
+          </ul>
+          <div class="row">
+            <button id="more" class="ghost" type="button">load more</button>
+            <span id="history-note" class="meta"></span>
+          </div>
+
+          <details class="browse">
+            <summary>…or pick any file in gcodes/</summary>
+            <input
+              id="file-search"
+              class="search"
+              type="search"
+              placeholder="filter files…"
+              autocomplete="off"
+            />
+            <ul id="files" class="files" aria-live="polite">
+              <li class="empty">not loaded yet</li>
+            </ul>
+            <button id="refresh" class="ghost" type="button">rescan the printer</button>
+          </details>
+        </section>
+
+        <section class="col">
+          <h2><span class="num">2</span> What it looks like</h2>
+          <p class="hint">
+            Best shots: the defect close up, the whole part on the bed, and a side
+            view of the layer band where it started.
+          </p>
+          <label id="drop" class="drop" for="picker">
+            <input id="picker" type="file" accept="image/*" multiple hidden />
+            <span id="drop-text">drop photos here, or tap to choose</span>
+          </label>
+          <div class="row tight">
+            <button id="choose" class="ghost" type="button">choose photos</button>
+            <label class="ghost camera" for="camera">
+              <input id="camera" type="file" accept="image/*" capture="environment" hidden />
+              take a photo
+            </label>
+          </div>
+          <ul id="thumbs" class="thumbs"></ul>
+
+          <h2><span class="num">3</span> What you noticed</h2>
+          <textarea
+            id="notes"
+            rows="4"
+            placeholder="e.g. started on layer 210 after the filament change; left wall only; PETG, dried 6h ago"
+          ></textarea>
+
+          <div class="go">
+            <button id="diagnose" type="button" disabled>Diagnose</button>
+            <span id="status" class="status" aria-live="polite"></span>
+          </div>
+        </section>
+
+        <section class="col wide">
+          <h2><span class="num">4</span> What to change</h2>
+          <div id="result" class="result">
+            <p class="placeholder">
+              Nothing yet. Recommendations are checked against the real OrcaSlicer
+              catalog — a setting the model invents is dropped and listed under
+              “not usable”, never quietly applied.
+            </p>
+          </div>
+        </section>
+      </div>
+
+      <!-- ---------------------------------------------------------------- -->
+      <!-- settings                                                         -->
+      <!-- ---------------------------------------------------------------- -->
+      <div id="view-settings" class="settings" hidden>
+        <section class="card">
+          <h2>Model endpoint</h2>
+          <p class="hint">
+            Any OpenAI-compatible <strong>Responses API</strong>: llama.cpp,
+            Ollama, LM Studio, vLLM, or a hosted gateway. Give the base URL —
+            printlab appends <code>/responses</code>.
+          </p>
+          <label class="field"
+            ><span>Base URL</span
+            ><input id="s-base" type="url" placeholder="http://192.168.1.90:8000/v1" inputmode="url"
+          /></label>
+          <p class="derived">endpoint: <code id="s-endpoint">—</code></p>
+          <label class="field"
+            ><span>Model id</span
+            ><input
+              id="s-model"
+              type="text"
+              list="s-model-list"
+              placeholder="qwen2.5-vl:7b"
+              autocomplete="off"
+          /></label>
+          <datalist id="s-model-list"></datalist>
+          <label class="field"
+            ><span>API key</span
+            ><input
+              id="s-key"
+              type="password"
+              autocomplete="off"
+              spellcheck="false"
+              placeholder="unchanged"
+          /></label>
+          <p class="derived">
+            <span id="s-key-state" class="badge"></span>
+            <button id="s-key-clear" class="linkbtn" type="button">remove the key</button>
+          </p>
+          <div class="field-row">
+            <label class="field small"
+              ><span>Samples</span
+              ><input id="s-samples" type="number" min="1" max="9" step="1" inputmode="numeric"
+            /></label>
+            <label class="field small"
+              ><span>Temperature</span
+              ><input id="s-temp" type="number" min="0" max="2" step="0.1" inputmode="decimal"
+            /></label>
+            <label class="field small"
+              ><span>Timeout (s)</span
+              ><input id="s-timeout" type="number" min="10" max="1800" step="10" inputmode="numeric"
+            /></label>
+          </div>
+          <div class="toggles">
+            <label class="toggle"
+              ><input id="s-images" type="checkbox" /><span>send the photos</span></label
+            >
+            <label class="toggle"
+              ><input id="s-schema" type="checkbox" /><span>ask for JSON schema</span></label
+            >
+          </div>
+          <label class="field"
+            ><span>Fleet notes for the prompt</span
+            ><textarea
+              id="s-notes"
+              rows="3"
+              placeholder="e.g. both printers run PETG and PLA; 0.6 mm nozzle; filament is dried in a box"
+            ></textarea
+          ></label>
+          <div class="row">
+            <button id="s-test-llm" class="ghost" type="button">test connection</button>
+            <span id="s-llm-result" class="status"></span>
+          </div>
+        </section>
+
+        <section class="card">
+          <h2>Printers</h2>
+          <p class="hint">
+            Moonraker base URLs on this network. A bare host gets port 7125. Saved
+            here, they replace the config file's list.
+          </p>
+          <div id="s-printers" class="printer-list"></div>
+          <div class="row">
+            <button id="s-add-printer" class="ghost" type="button">add printer</button>
+          </div>
+        </section>
+
+        <section class="card actions">
+          <div class="row">
+            <button id="s-save" type="button">Save settings</button>
+            <button id="s-cancel" class="ghost" type="button">discard changes</button>
+          </div>
+          <p id="s-msg" class="status" aria-live="polite"></p>
+          <p class="fine">
+            Settings are saved to <code id="s-overlay">data/settings.json</code> and
+            <strong>override the config file and the environment</strong> until reset.
+            Where the running values came from:
+            <span id="s-provenance" class="chips"></span>
+          </p>
+          <p class="fine warnbox">
+            No authentication: this page is for your LAN. Anyone who can reach it can
+            read your file list and the model endpoint's key is stored on the server.
+          </p>
+          <div class="row">
+            <a class="chip link" href="/api/doctor" target="_blank" rel="noreferrer">doctor</a>
+            <a class="chip link" href="/api/settings" target="_blank" rel="noreferrer">raw settings</a>
+            <button id="s-reset" class="ghost danger" type="button">reset to file + env</button>
+          </div>
+        </section>
+      </div>
     </main>
 
     <footer>
@@ -95,6 +266,54 @@
       >
       <span id="record-note"></span>
     </footer>
+
+    <template id="tpl-printer-row">
+      <div class="prow">
+        <div class="field-row">
+          <label class="field small"
+            ><span>Name</span><input class="p-name" type="text" autocomplete="off"
+          /></label>
+          <label class="field small"
+            ><span>Label</span><input class="p-label" type="text" autocomplete="off"
+          /></label>
+        </div>
+        <label class="field"
+          ><span>Moonraker URL</span
+          ><input class="p-url" type="url" placeholder="http://192.168.1.50:7125" inputmode="url"
+        /></label>
+        <label class="field"
+          ><span>API key (optional)</span
+          ><input class="p-key" type="password" autocomplete="off" spellcheck="false" placeholder="unchanged"
+        /></label>
+        <div class="field-row">
+          <label class="field small"
+            ><span>Nozzle mm</span
+            ><input class="p-nozzle" type="number" min="0.1" max="2" step="0.05" inputmode="decimal"
+          /></label>
+          <label class="field small"
+            ><span>Layer mm</span
+            ><input class="p-layer" type="number" min="0.02" max="1" step="0.01" inputmode="decimal"
+          /></label>
+          <label class="field small"
+            ><span>Ceiling mm³/s</span
+            ><input class="p-ceiling" type="number" min="1" max="100" step="0.5" inputmode="decimal"
+          /></label>
+        </div>
+        <div class="field-row">
+          <label class="field small"
+            ><span>gcodes subfolder</span><input class="p-root" type="text" autocomplete="off"
+          /></label>
+          <label class="toggle wide"
+            ><input class="p-start" type="checkbox" /><span>allow starting prints</span></label
+          >
+        </div>
+        <div class="row">
+          <button class="ghost p-test" type="button">test</button>
+          <span class="status p-result"></span>
+          <button class="ghost danger p-del" type="button">remove</button>
+        </div>
+      </div>
+    </template>
 
     <script src="/app.js"></script>
   </body>

@@ -9,6 +9,7 @@ use axum::body::Body;
 use axum::http::{Request, StatusCode};
 use base64::Engine as _;
 use http_body_util::BodyExt;
+use pl_config::Registry;
 use pl_config::{Config, Web};
 use pl_diagnose::{aggregate, Ask, Cause, Diagnosis, RawChange, Report, Suggestion};
 use pl_printers::{GcodeFile, Health};
@@ -42,6 +43,10 @@ impl Fake {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .clone()
+    }
+
+    fn cfg(&self) -> &Config {
+        self.cfg.as_ref().expect("fake built with a config")
     }
 
     fn ask(&self) -> Option<Ask> {
@@ -99,6 +104,38 @@ fn diagnosis() -> Diagnosis {
         measurements_needed: vec!["line width, mm".into()],
     };
     aggregate(std::slice::from_ref(&s), 1)
+}
+
+fn scratch_dir(name: &str) -> std::path::PathBuf {
+    let dir = std::env::temp_dir().join(format!(
+        "pl-{name}-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .subsec_nanos()
+    ));
+    std::fs::create_dir_all(&dir).expect("temp dir");
+    dir
+}
+
+fn job(job_id: &str, filename: &str, status: &str, duration: f64, message: Option<&str>) -> Value {
+    json!({
+        "job_id": job_id,
+        "filename": filename,
+        "status": status,
+        "exists": true,
+        "start_time": 1_766_000_000.0,
+        "end_time": 1_766_000_000.0 + duration,
+        "print_duration": duration,
+        "total_duration": duration + 60.0,
+        "filament_mm": 1234.0,
+        "layer_height": 0.2,
+        "first_layer_height": 0.24,
+        "layer_count": 214.0,
+        "object_height": 43.0,
+        "message": message,
+    })
 }
 
 fn file(filename: &str, size: u64, slicer: &str) -> GcodeFile {
@@ -196,8 +233,102 @@ impl Backend for Fake {
         Ok(json!([{"id": "qwen-vl"}]))
     }
 
-    fn config(&self) -> &Config {
-        self.cfg.as_ref().expect("fake built with a config")
+    async fn history(
+        &self,
+        name: &str,
+        limit: usize,
+        offset: usize,
+        needle: Option<String>,
+    ) -> Result<Value, pl_web::Error> {
+        self.asked("history");
+        let all = || {
+            vec![
+                job(
+                    "job_3",
+                    "benchy.gcode",
+                    "error",
+                    600.0,
+                    Some("Move out of range"),
+                ),
+                job("job_2", "tests/strip.gcode", "completed", 180.0, None),
+                job("job_1", "old.gcode", "cancelled", 30.0, None),
+            ]
+        };
+        // Mirrors the real handler's two response shapes, including `query` on a
+        // filtered request: a fake that lies about the contract tests nothing.
+        if let Some(q) = needle.as_deref().map(str::trim).filter(|q| !q.is_empty()) {
+            let needle = q.to_lowercase();
+            let hits: Vec<Value> = all()
+                .into_iter()
+                .filter(|j| {
+                    j["filename"]
+                        .as_str()
+                        .unwrap_or_default()
+                        .to_lowercase()
+                        .contains(&needle)
+                })
+                .collect();
+            return Ok(json!({
+                "printer": name,
+                "query": q,
+                "total": hits.len(),
+                "offset": 0,
+                "jobs": hits,
+                "searched": 200,
+            }));
+        }
+        let jobs: Vec<Value> = all().into_iter().skip(offset).take(limit).collect();
+        Ok(json!({"printer": name, "total": 3, "offset": offset, "jobs": jobs}))
+    }
+
+    async fn test_printer(&self, url: &str, _api_key: Option<String>) -> Value {
+        self.asked("test_printer");
+        json!({"name": "probe", "ok": !url.contains("bad"), "url": url, "gcode_files": 4})
+    }
+
+    async fn test_llm(
+        &self,
+        base_url: &str,
+        _api_key: Option<String>,
+        model: Option<String>,
+    ) -> Value {
+        self.asked("test_llm");
+        let offered = model.as_deref().is_none_or(|m| m.contains("qwen"));
+        json!({
+            "base_url": base_url,
+            "responses_url": format!("{base_url}/responses"),
+            "ok": offered,
+            "models": ["qwen2.5-vl:7b"],
+            "problem": if offered { Value::Null } else { json!("not offered") },
+        })
+    }
+
+    fn settings(&self) -> Value {
+        self.asked("settings");
+        let mut v = pl_web::settings_json(self.cfg());
+        v["provenance"] = json!({"llm.model": "environment"});
+        v["overlay"] = json!({});
+        v["overlay_path"] = json!("data/settings.json");
+        v["has_saved_settings"] = json!(false);
+        v
+    }
+
+    fn save_settings(&self, patch: pl_config::Overlay) -> Result<Value, pl_web::Error> {
+        self.asked("save_settings");
+        let mut cfg = self.cfg().clone();
+        patch.apply(&mut cfg);
+        cfg.validate()
+            .map_err(|e| pl_web::Error::BadRequest(e.to_string()))?;
+        Ok(pl_web::settings_json(&cfg))
+    }
+
+    fn reset_settings(&self) -> Result<Value, pl_web::Error> {
+        self.asked("reset_settings");
+        Ok(self.settings())
+    }
+
+    fn config(&self) -> Config {
+        self.cfg.as_ref().expect("fake built with a config").clone()
     }
 }
 
@@ -568,7 +699,7 @@ async fn an_unknown_route_is_json_not_html() {
 
 #[tokio::test]
 async fn the_live_backend_builds_from_a_config_and_answers_without_a_network() {
-    let app = App::new(Live::new(config()));
+    let app = App::new(Live::from_config(config()));
     let (status, _, body) = call(app, get("/api/config")).await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(
@@ -576,7 +707,7 @@ async fn the_live_backend_builds_from_a_config_and_answers_without_a_network() {
         "http://10.0.0.9:8000/v1/responses"
     );
 
-    let (status, _, body) = call(App::new(Live::new(config())), get("/api/catalog")).await;
+    let (status, _, body) = call(App::new(Live::from_config(config())), get("/api/catalog")).await;
     assert_eq!(status, StatusCode::OK);
     assert!(body
         .as_array()
@@ -590,12 +721,16 @@ async fn an_unreachable_printer_lists_nothing_rather_than_500ing() {
     // Port 1 refuses at once, so this cannot hang the suite.
     let mut cfg = config();
     cfg.printers[0].url = "http://127.0.0.1:1".into();
-    let (status, _, body) = call(App::new(Live::new(cfg)), get("/api/printers/voron/files")).await;
+    let (status, _, body) = call(
+        App::new(Live::from_config(cfg)),
+        get("/api/printers/voron/files"),
+    )
+    .await;
     assert_eq!(status, StatusCode::OK, "{body}");
     assert_eq!(body["count"], 0, "an empty listing is honest");
 
     let (status, _, body) = call(
-        App::new(Live::new(config())),
+        App::new(Live::from_config(config())),
         get("/api/printers/nosuchprinter/files"),
     )
     .await;
@@ -612,4 +747,278 @@ fn the_request_shape_defaults_are_sane() {
     assert!(req.printer.is_none());
     assert!(req.images.is_empty());
     assert!(req.notes.is_none());
+}
+
+// ---------------------------------------------------------------------------
+// The console: settings, history, connection tests
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn settings_are_readable_and_never_show_the_key() {
+    let (status, _, body) = call(app(), get("/api/settings")).await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(!body.to_string().contains("sk-do-not-leak"), "{body}");
+    assert_eq!(body["llm"]["api_key_set"], true);
+    assert_eq!(
+        body["llm"]["responses_url"],
+        "http://10.0.0.9:8000/v1/responses"
+    );
+    assert_eq!(body["printers"][0]["name"], "voron");
+    assert_eq!(body["web"]["max_images"], 6);
+    assert_eq!(
+        body["provenance"]["llm.model"], "environment",
+        "the console must say where a value comes from: {body}"
+    );
+    assert_eq!(body["has_saved_settings"], false);
+    assert_eq!(body["overlay_path"], "data/settings.json");
+}
+
+#[tokio::test]
+async fn saving_settings_from_the_console_takes_effect_at_once() {
+    let dir = scratch_dir("live");
+    let overlay = dir.join("settings.json");
+    let env = |k: &str| -> Option<String> {
+        match k {
+            "PRINTLAB_PRINTERS" => Some("a=http://10.0.0.1:7125".into()),
+            "PRINTLAB_LLM_BASE_URL" => Some("http://10.0.0.9:8000/v1".into()),
+            "PRINTLAB_MODEL" => Some("qwen-vl".into()),
+            _ => None,
+        }
+    };
+    // One running service, saved to once, read from twice: the point is that no
+    // restart is involved.
+    let app = App::new(Live::new(Registry::in_memory_at(config(), overlay.clone())));
+
+    let patch = json!({
+        "printers": [
+            {"name":"rider","label":"Rider 100","url":"http://10.0.0.77:7125","nozzle_mm":0.6,
+             "max_volumetric_speed_mm3_s":17.5},
+            {"name":"mini","url":"http://10.0.0.6:7125"}
+        ],
+        "llm": {"base_url":"http://10.0.0.99:11434/v1","model":"llava:34b","api_key":"sk-from-ui","samples":5}
+    });
+    let (status, _, saved) = call(app.clone(), post("/api/settings", patch.clone())).await;
+    assert_eq!(status, StatusCode::OK, "{saved}");
+    assert_eq!(saved["llm"]["model"], "llava:34b");
+    assert_eq!(saved["printers"][0]["name"], "rider");
+    assert_eq!(saved["printers"][0]["nozzle_mm"], 0.6);
+    assert_eq!(saved["printers"][0]["ceiling_measured"], true);
+    assert_eq!(
+        saved["printers"][1]["ceiling_measured"], false,
+        "the fallback is flagged"
+    );
+    assert_eq!(saved["has_saved_settings"], true);
+    assert!(!saved.to_string().contains("sk-from-ui"), "not echoed back");
+
+    // The boot route agrees, which is what makes the page change behaviour.
+    let (_, _, boot) = call(app.clone(), get("/api/config")).await;
+    assert_eq!(boot["llm"]["model"], "llava:34b");
+    assert_eq!(boot["printers"][0]["label"], "Rider 100");
+
+    // And the file it wrote would drive the next process exactly the same way.
+    let reloaded = Registry::load(None, &overlay, env).unwrap();
+    assert_eq!(reloaded.config.llm.model, "llava:34b");
+    assert_eq!(reloaded.config.printers[0].name, "rider");
+    assert_eq!(reloaded.config.llm.api_key.as_deref(), Some("sk-from-ui"));
+    assert_eq!(reloaded.source("llm.model"), pl_config::Source::Ui);
+    assert_eq!(
+        reloaded.source("web.record_path"),
+        pl_config::Source::Default
+    );
+    // The file holds a key, so it must not be world-readable.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::metadata(&overlay).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o600, "settings file mode is {mode:#o}");
+    }
+
+    // A partial save leaves the rest alone.
+    let (_, _, after) = call(
+        app.clone(),
+        post("/api/settings", json!({"llm": {"samples": 2}})),
+    )
+    .await;
+    assert_eq!(after["llm"]["samples"], 2);
+    assert_eq!(
+        after["llm"]["model"], "llava:34b",
+        "the earlier save is still there"
+    );
+
+    // Reset deletes the overlay and falls back to the environment.
+    let fresh = App::new(Live::new(Registry::load(None, &overlay, env).unwrap()));
+    let (status, _, reset) = call(fresh, post_empty("/api/settings/reset")).await;
+    assert_eq!(status, StatusCode::OK, "{reset}");
+    assert!(!overlay.exists(), "reset removes the file");
+    assert_eq!(reset["has_saved_settings"], false);
+    assert_eq!(reset["llm"]["model"], "qwen-vl", "back under the overlay");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn a_console_save_that_would_break_the_service_is_refused() {
+    // A bare config: nothing here should reach the disk, which is the point.
+    let make = || App::new(Live::from_config(config()));
+
+    let (status, _, err) = call(
+        make(),
+        post(
+            "/api/settings",
+            json!({"llm": {"base_url": "http://ok/v1", "samples": 42}}),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{err}");
+    assert!(
+        err["error"].as_str().unwrap().contains("samples"),
+        "name the field: {err}"
+    );
+
+    // No printers at all: refused, not half-applied.
+    let (status, _, err) = call(make(), post("/api/settings", json!({"printers": []}))).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{err}");
+
+    // A printer URL with a path double-prefixes every endpoint.
+    let (status, _, _) = call(
+        make(),
+        post(
+            "/api/settings",
+            json!({"printers": [{"name":"x","url":"http://h/printer"}]}),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+}
+
+#[tokio::test]
+async fn a_test_connection_never_writes_anything() {
+    let fake = Fake::default().with_cfg(config());
+    let (status, _, body) = call(
+        App::new(fake.clone()),
+        post(
+            "/api/settings/test/printer",
+            json!({"url": "http://192.168.1.60:7125", "api_key": "mk"}),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["ok"], true);
+    assert_eq!(body["gcode_files"], 4, "the test also counts files");
+
+    // The URL check is the real backend's, and it runs before any request, so
+    // this costs nothing and proves a typo is caught at the console.
+    let (_, _, bad) = call(
+        App::new(Live::from_config(config())),
+        post("/api/settings/test/printer", json!({"url": "nonsense"})),
+    )
+    .await;
+    assert_eq!(
+        bad["ok"], false,
+        "a typo is caught here, not in a diagnosis"
+    );
+    assert!(
+        bad["problem"].as_str().unwrap().contains("base URL"),
+        "say what is wrong: {bad}"
+    );
+
+    let (_, _, llm) = call(
+        App::new(fake.clone()),
+        post(
+            "/api/settings/test/llm",
+            json!({"base_url": "http://10.0.0.9:8000/v1", "model": "qwen2.5-vl:7b"}),
+        ),
+    )
+    .await;
+    assert_eq!(llm["ok"], true);
+    assert_eq!(llm["responses_url"], "http://10.0.0.9:8000/v1/responses");
+    let (_, _, wrong) = call(
+        App::new(fake.clone()),
+        post(
+            "/api/settings/test/llm",
+            json!({"base_url": "http://10.0.0.9:8000/v1", "model": "gpt-4v"}),
+        ),
+    )
+    .await;
+    assert_eq!(wrong["ok"], false);
+
+    let calls = fake.calls();
+    assert!(
+        !calls.contains(&"save_settings".to_string()),
+        "probing must not persist: {calls:?}"
+    );
+    assert!(
+        !calls.contains(&"diagnose".to_string()),
+        "and must not spend a model call"
+    );
+}
+
+#[tokio::test]
+async fn print_history_pages_and_searches() {
+    let fake = Fake::default().with_cfg(config());
+    let (status, _, body) = call(app(), get("/api/printers/voron/history")).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["total"], 3);
+    assert_eq!(
+        body["jobs"].as_array().unwrap().len(),
+        3,
+        "fewer than the default 5 exist"
+    );
+    assert_eq!(body["jobs"][0]["status"], "error");
+    assert_eq!(
+        body["jobs"][0]["message"], "Move out of range",
+        "the failure text is evidence"
+    );
+
+    let (_, _, page) = call(app(), get("/api/printers/voron/history?limit=1&offset=1")).await;
+    assert_eq!(page["jobs"].as_array().unwrap().len(), 1);
+    assert_eq!(page["offset"], 1, "the client's cursor comes back");
+    assert_eq!(page["jobs"][0]["filename"], "tests/strip.gcode");
+
+    let (_, _, found) = call(app(), get("/api/printers/voron/history?q=strip")).await;
+    assert_eq!(found["query"], "strip");
+    assert_eq!(found["jobs"].as_array().unwrap().len(), 1);
+    assert_eq!(found["total"], 1);
+
+    let (status, _, err) = call(app(), get("/api/printers/ghost/history")).await;
+    assert_eq!(status, StatusCode::OK, "the fake answers any name");
+    assert_eq!(err["printer"], "ghost");
+    assert!(fake.calls().is_empty(), "each call used its own fake");
+}
+
+#[tokio::test]
+async fn a_diagnosis_carries_the_chosen_print_into_the_evidence() {
+    let fake = Fake::default().with_cfg(config());
+    let req = post(
+        "/api/diagnose",
+        json!({
+            "printer": "voron",
+            "filename": "benchy.gcode",
+            "source": {
+                "filename": "benchy.gcode",
+                "job_id": "job_3",
+                "status": "error",
+                "print_duration_s": 600.0,
+                "layer_count": 214.0,
+                "message": "Move out of range"
+            },
+            "images": []
+        }),
+    );
+    let (status, _, report) = call(App::new(fake.clone()), req).await;
+    assert_eq!(status, StatusCode::OK, "{report}");
+    let asked = fake.ask().expect("diagnose called");
+    let src = asked.source.expect("the source reached the pipeline");
+    assert_eq!(src.job_id.as_deref(), Some("job_3"));
+    assert_eq!(src.message.as_deref(), Some("Move out of range"));
+    assert_eq!(
+        src.describe(),
+        "status error, printed for 10 min, 214 expected layers"
+    );
+}
+
+fn post_empty(path: &str) -> axum::http::Request<Body> {
+    axum::http::Request::post(path)
+        .header("content-type", "application/json")
+        .body(Body::empty())
+        .unwrap()
 }

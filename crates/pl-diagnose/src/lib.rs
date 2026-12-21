@@ -101,6 +101,124 @@ impl Image {
     }
 }
 
+/// The print the photos came from, as recorded by Moonraker's history.
+///
+/// Chosen from a list rather than typed, which is why it exists as a type at all:
+/// "this file, this attempt" carries facts no photo holds — that it failed at 82%,
+/// that it ran six hours, that Klipper killed it with a move-out-of-range. That
+/// last one reorders the whole hypothesis space, and the prompt says so.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct PrintSource {
+    /// Path relative to the printer's `gcodes/`.
+    pub filename: String,
+    /// Moonraker's job id, so a ledger entry can be tied back to a print.
+    #[serde(default)]
+    pub job_id: Option<String>,
+    /// `completed`, `cancelled`, `error`, `in_progress`, `pending`.
+    pub status: String,
+    /// Unix seconds the print started.
+    #[serde(default)]
+    pub started_at: Option<f64>,
+    /// Unix seconds it ended; `None` while running.
+    #[serde(default)]
+    pub ended_at: Option<f64>,
+    /// Print-only duration, seconds.
+    #[serde(default)]
+    pub print_duration_s: f64,
+    /// Including pauses and heat-up, seconds.
+    #[serde(default)]
+    pub total_duration_s: f64,
+    /// Filament advanced, mm.
+    #[serde(default)]
+    pub filament_mm: f64,
+    /// Layers the slicer expected.
+    #[serde(default)]
+    pub layer_count: f64,
+    /// Layer height the job ran at, mm.
+    #[serde(default)]
+    pub layer_height_mm: f64,
+    /// Klipper's own failure text, when there was one.
+    #[serde(default)]
+    pub message: Option<String>,
+}
+
+impl PrintSource {
+    /// Take the context from one history entry.
+    #[must_use]
+    pub fn from_job(job: &pl_printers::PrintJob) -> Self {
+        Self {
+            filename: job.filename.clone(),
+            job_id: Some(job.job_id.clone()),
+            status: job.status.clone(),
+            started_at: (job.start_time > 0.0).then_some(job.start_time),
+            ended_at: (job.end_time > 0.0).then_some(job.end_time),
+            print_duration_s: job.print_duration,
+            total_duration_s: job.total_duration,
+            filament_mm: job.filament_mm,
+            layer_count: job.layer_count,
+            layer_height_mm: job.layer_height,
+            message: job.message.clone(),
+        }
+    }
+
+    /// The facts, as prompt text.
+    #[must_use]
+    pub fn describe(&self) -> String {
+        let mut bits = vec![format!("status {}", self.status)];
+        if self.print_duration_s > 0.0 {
+            bits.push(format!(
+                "printed for {}",
+                human_duration(self.print_duration_s)
+            ));
+        }
+        if self.total_duration_s > self.print_duration_s {
+            bits.push(format!(
+                "wall clock {} (so {} of pauses or heating)",
+                human_duration(self.total_duration_s),
+                human_duration(self.total_duration_s - self.print_duration_s)
+            ));
+        }
+        if self.filament_mm > 0.0 {
+            bits.push(format!("{:.0} mm filament", self.filament_mm));
+        }
+        if self.layer_count > 0.0 {
+            bits.push(format!("{:.0} expected layers", self.layer_count));
+        }
+        if self.layer_height_mm > 0.0 {
+            bits.push(format!("{:.2} mm layers", self.layer_height_mm));
+        }
+        if let Some(end) = self.ended_at.or(self.started_at) {
+            let hours_ago =
+                (time::OffsetDateTime::now_utc().unix_timestamp() as f64 - end) / 3600.0;
+            if hours_ago > 0.0 && hours_ago < 24.0 * 400.0 {
+                bits.push(format!("ended {:.1} h ago", hours_ago.max(0.0)));
+            }
+        }
+        bits.join(", ")
+    }
+}
+
+/// A duration the way a person says it. `0.0 h` for a 90-second test print is
+/// not information, and short artifacts are exactly what a calibration loop
+/// prints most of.
+#[must_use]
+pub fn human_duration(secs: f64) -> String {
+    if !secs.is_finite() || secs <= 0.0 {
+        return "0 s".into();
+    }
+    if secs < 90.0 {
+        return format!("{secs:.0} s");
+    }
+    if secs < 3600.0 {
+        return format!("{:.0} min", secs / 60.0);
+    }
+    let h = secs / 3600.0;
+    if h < 10.0 {
+        return format!("{h:.1} h");
+    }
+    format!("{h:.0} h")
+}
+
 /// What was asked for.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct Ask {
@@ -121,6 +239,9 @@ pub struct Ask {
     /// Photos, in the order they should be read.
     #[serde(default)]
     pub images: Vec<Image>,
+    /// Which print the photos came from, when the caller picked one.
+    #[serde(default)]
+    pub source: Option<PrintSource>,
 }
 
 /// The printer, reduced to what a diagnosis needs.
@@ -175,6 +296,9 @@ pub struct Evidence {
     pub images_delivered: bool,
     /// The operator's words.
     pub notes: Option<String>,
+    /// The job these photos came from, when one was selected.
+    #[serde(default)]
+    pub source: Option<PrintSource>,
 }
 
 /// Build the file digest. The whole point is the size: this function's output is
@@ -269,6 +393,7 @@ pub fn evidence_from(
         image_count: 0,
         images_delivered: false,
         notes: None,
+        source: None,
     }
 }
 
@@ -837,6 +962,26 @@ pub fn user_text(ev: &Evidence) -> String {
     }
     s.push('\n');
 
+    if let Some(src) = &ev.source {
+        s.push_str("## The print these photos came from\n");
+        s.push_str(&format!("{} — {}\n", src.filename, src.describe()));
+        if let Some(msg) = src
+            .message
+            .as_deref()
+            .map(str::trim)
+            .filter(|m| !m.is_empty())
+        {
+            s.push_str(&format!(
+                "Klipper reported: {msg}\n(that is the machine's own account of how the print died, and it \
+                 outranks an interpretation of a photo)\n"
+            ));
+        }
+        if src.status == "in_progress" {
+            s.push_str("the print is still running, so the defect is being produced now\n");
+        }
+        s.push('\n');
+    }
+
     if let Some(notes) = ev.notes.as_deref().map(str::trim).filter(|n| !n.is_empty()) {
         s.push_str("## What the operator reports\n");
         s.push_str(notes);
@@ -1190,6 +1335,7 @@ impl<M: pl_printers::Moonraker, L: Llm + ?Sized> Engine<M, L> {
         let ceiling = printer.map(|p| self.cfg.ceiling_for(p));
         let mut ev = digest(&program, printer, ceiling);
         ev.image_count = ask.images.len();
+        ev.source = ask.source.clone();
         ev.images_delivered = self.cfg.llm.send_images && !ask.images.is_empty();
         ev.notes = ask.notes.clone();
 
@@ -1523,6 +1669,7 @@ impl Report {
             "at": self.created_at,
             "printer": self.printer,
             "file": self.file,
+            "source": self.evidence.get("source").cloned().unwrap_or(Value::Null),
             "model": self.model,
             "model_seconds": self.model_seconds,
             "image_names": images.iter().map(|i| &i.name).collect::<Vec<_>>(),
@@ -1682,6 +1829,27 @@ mod tests {
             cannot_tell_apart: vec![],
             measurements_needed: vec!["line width, mm".into()],
         }
+    }
+
+    #[test]
+    fn durations_are_said_the_way_a_person_says_them() {
+        assert_eq!(human_duration(0.0), "0 s");
+        assert_eq!(
+            human_duration(-5.0),
+            "0 s",
+            "no negative durations in a prompt"
+        );
+        assert_eq!(human_duration(f64::NAN), "0 s");
+        assert_eq!(human_duration(45.0), "45 s");
+        assert_eq!(human_duration(120.0), "2 min");
+        assert_eq!(human_duration(3_599.0), "60 min", "just under an hour");
+        assert_eq!(human_duration(3_600.0), "1.0 h");
+        assert_eq!(human_duration(21_600.0), "6.0 h");
+        assert_eq!(
+            human_duration(43_200.0),
+            "12 h",
+            "no pointless decimals past 10 h"
+        );
     }
 
     #[test]

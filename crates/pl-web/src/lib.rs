@@ -20,7 +20,8 @@ use axum::routing::{get, post};
 use axum::{Json, Router};
 use base64::Engine as _;
 use pl_config::Config;
-use pl_diagnose::{Ask, Engine, Image, Report};
+use pl_config::{Overlay, Registry};
+use pl_diagnose::{Ask, Engine, Image, PrintSource, Report};
 use pl_llm::ResponsesApi;
 use pl_printers::{GcodeFile, Health};
 use serde::{Deserialize, Serialize};
@@ -102,6 +103,11 @@ impl IntoResponse for Error {
 
 /// What a backend must be able to do. Everything the handlers need, and nothing
 /// they don't.
+///
+/// `config` returns an owned clone rather than a borrow: the live backend keeps
+/// its configuration behind a lock so the console can change it while requests
+/// are in flight, and a handler must not hold that lock for the length of a
+/// diagnosis.
 pub trait Backend: Send + Sync + 'static {
     /// Run one diagnosis.
     fn diagnose<'a>(
@@ -124,53 +130,134 @@ pub trait Backend: Send + Sync + 'static {
         name: &str,
     ) -> impl std::future::Future<Output = Result<Vec<GcodeFile>, Error>> + Send;
 
-    /// Start a job, if that printer allows it.
-    fn start<'a>(
-        &'a self,
-        name: &'a str,
-        filename: &'a str,
+    /// Recent print jobs on a printer, newest first.
+    fn history(
+        &self,
+        name: &str,
+        limit: usize,
+        offset: usize,
+        needle: Option<String>,
     ) -> impl std::future::Future<Output = Result<Value, Error>> + Send;
 
-    /// The model endpoint, as reported by `GET /models`, for the doctor page.
+    /// Start a job, if that printer allows it.
+    fn start(
+        &self,
+        name: &str,
+        filename: &str,
+    ) -> impl std::future::Future<Output = Result<Value, Error>> + Send;
+
+    /// The configured model endpoint's model list, for the doctor page.
     fn probe_llm(&self) -> impl std::future::Future<Output = Result<Value, String>> + Send;
 
-    /// Where to write records, and the config for the UI.
-    fn config(&self) -> &Config;
+    /// Probe a Moonraker URL that is not saved yet: "test before you save".
+    fn test_printer(
+        &self,
+        url: &str,
+        api_key: Option<String>,
+    ) -> impl std::future::Future<Output = Value> + Send;
+
+    /// Probe a model endpoint that is not saved yet, and whether it has `model`.
+    fn test_llm(
+        &self,
+        base_url: &str,
+        api_key: Option<String>,
+        model: Option<String>,
+    ) -> impl std::future::Future<Output = Value> + Send;
+
+    /// The effective config as the console sees it: redacted, with provenance.
+    fn settings(&self) -> Value;
+
+    /// Persist console changes and apply them to the running service.
+    fn save_settings(&self, patch: Overlay) -> Result<Value, Error>;
+
+    /// Drop the overlay and fall back to the config file and environment.
+    fn reset_settings(&self) -> Result<Value, Error>;
+
+    /// A snapshot of the configuration in force.
+    fn config(&self) -> Config;
 }
 
-/// The production backend: real HTTP to Moonraker, real HTTP to the model.
-pub struct Live {
-    /// Loaded configuration.
+/// One immutable view of the configuration plus the transports built from it.
+///
+/// Handlers take an `Arc<Snapshot>` and hold it for the request, so saving new
+/// settings mid-diagnosis cannot change the printers or the model out from under
+/// a run that already started.
+pub struct Snapshot {
+    /// The effective configuration.
     pub cfg: Config,
-    /// Shared Moonraker transport.
+    /// Moonraker transport built from it.
     pub moonraker: pl_printers::Http,
-    /// The engine that does the actual work.
-    pub engine: Engine<pl_printers::Http, ResponsesApi>,
+    /// The model client built from it.
+    pub llm: ResponsesApi,
+}
+
+impl Snapshot {
+    /// The engine that runs a diagnosis against this snapshot.
+    #[must_use]
+    pub fn engine(&self) -> Engine<pl_printers::Http, ResponsesApi> {
+        Engine {
+            cfg: self.cfg.clone(),
+            moonraker: self.moonraker.clone(),
+            llm: self.llm.clone(),
+        }
+    }
+}
+
+/// The production backend: real HTTP to Moonraker and to the model, with the
+/// console's settings layered on top.
+pub struct Live {
+    registry: std::sync::Arc<std::sync::RwLock<Registry>>,
+    /// One client for everything: a snapshot rebuild must not rebuild the pool.
+    http: reqwest::Client,
 }
 
 impl Live {
-    /// Build the live backend from a validated config.
+    /// Build the live backend from a loaded registry.
     #[must_use]
-    pub fn new(cfg: Config) -> Self {
-        let moonraker = pl_printers::Http::new(std::time::Duration::from_secs(30));
-        let llm = ResponsesApi::new(cfg.llm.clone());
-        let engine = Engine {
-            cfg: cfg.clone(),
-            moonraker: moonraker.clone(),
-            llm,
-        };
+    pub fn new(registry: Registry) -> Self {
         Self {
-            cfg,
-            moonraker,
-            engine,
+            registry: std::sync::Arc::new(std::sync::RwLock::new(registry)),
+            http: reqwest::Client::builder()
+                .timeout(std::time::Duration::from_secs(300))
+                .connect_timeout(std::time::Duration::from_secs(5))
+                .build()
+                .unwrap_or_default(),
         }
     }
 
-    fn printer(&self, name: &str) -> Result<&pl_config::Printer, Error> {
-        self.cfg.printer(name).ok_or_else(|| {
+    /// Build from a bare config, with no overlay on disk. Tests and one-shot CLI
+    /// paths use this; saving still works, into the default overlay path.
+    #[must_use]
+    pub fn from_config(cfg: Config) -> Self {
+        Self::new(Registry::in_memory(cfg))
+    }
+
+    /// The configuration and transports currently in force.
+    #[must_use]
+    pub fn snapshot(&self) -> std::sync::Arc<Snapshot> {
+        let guard = self
+            .registry
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let cfg = guard.config.clone();
+        std::sync::Arc::new(Snapshot {
+            moonraker: pl_printers::Http::with_client(self.http.clone()),
+            llm: ResponsesApi::with_client(cfg.llm.clone(), self.http.clone()),
+            cfg,
+        })
+    }
+
+    fn registry(&self) -> std::sync::RwLockReadGuard<'_, Registry> {
+        self.registry
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    fn printer<'a>(&self, snap: &'a Snapshot, name: &str) -> Result<&'a pl_config::Printer, Error> {
+        snap.cfg.printer(name).ok_or_else(|| {
             Error::NotFound(format!(
                 "no printer {name:?}; configured: {}",
-                self.cfg
+                snap.cfg
                     .printers
                     .iter()
                     .map(|p| p.name.as_str())
@@ -183,63 +270,284 @@ impl Live {
 
 impl Backend for Live {
     async fn diagnose(&self, ask: &Ask) -> Result<Report, pl_diagnose::Error> {
-        let report = self.engine.diagnose(ask).await?;
+        let snap = self.snapshot();
+        let report = snap.engine().diagnose(ask).await?;
         // A failed record must not cost the user their answer.
-        if let Err(e) = pl_diagnose::record_to_disk(&self.cfg, &report, &ask.images) {
+        let cfg = &snap.cfg;
+        if let Err(e) = pl_diagnose::record_to_disk(cfg, &report, &ask.images) {
             tracing::warn!(error = %e, "could not append to the diagnosis record");
         }
         Ok(report)
     }
 
     async fn health_one(&self, name: &str) -> Result<Health, Error> {
-        let printer = self.printer(name)?;
-        Ok(pl_printers::health(&self.moonraker, printer).await)
+        let snap = self.snapshot();
+        let printer = self.printer(&snap, name)?;
+        Ok(pl_printers::health(&snap.moonraker, printer).await)
     }
 
     async fn health_all(&self) -> Vec<Health> {
+        let snap = self.snapshot();
         let mut out = Vec::new();
-        for p in &self.cfg.printers {
-            out.push(pl_printers::health(&self.moonraker, p).await);
+        for p in &snap.cfg.printers {
+            out.push(pl_printers::health(&snap.moonraker, p).await);
         }
         out
     }
 
     async fn files(&self, name: &str) -> Result<Vec<GcodeFile>, Error> {
-        let printer = self.printer(name)?;
-        Ok(pl_printers::list_gcodes(&self.moonraker, printer).await)
+        let snap = self.snapshot();
+        let printer = self.printer(&snap, name)?;
+        Ok(pl_printers::list_gcodes(&snap.moonraker, printer).await)
+    }
+
+    async fn history(
+        &self,
+        name: &str,
+        limit: usize,
+        offset: usize,
+        needle: Option<String>,
+    ) -> Result<Value, Error> {
+        let snap = self.snapshot();
+        let printer = self.printer(&snap, name)?;
+        let matches = needle.filter(|q| !q.trim().is_empty());
+        if let Some(q) = matches {
+            let jobs =
+                pl_printers::search_history(&snap.moonraker, printer, &q, HISTORY_SEARCH_MAX)
+                    .await?;
+            return Ok(json!({
+                "printer": name,
+                "query": q,
+                "total": jobs.len(),
+                "offset": 0,
+                "jobs": jobs.into_iter().take(limit).collect::<Vec<_>>(),
+                "searched": HISTORY_SEARCH_MAX,
+            }));
+        }
+        let page = pl_printers::history(&snap.moonraker, printer, limit, offset).await?;
+        Ok(json!({
+            "printer": name,
+            "total": page.total,
+            "offset": page.offset,
+            "jobs": page.jobs,
+        }))
     }
 
     async fn start(&self, name: &str, filename: &str) -> Result<Value, Error> {
-        let printer = self.printer(name)?;
-        Ok(pl_printers::start_print(&self.moonraker, printer, filename).await?)
+        let snap = self.snapshot();
+        let printer = self.printer(&snap, name)?;
+        Ok(pl_printers::start_print(&snap.moonraker, printer, filename).await?)
     }
 
     async fn probe_llm(&self) -> Result<Value, String> {
-        let url = self.cfg.llm.models_url();
-        let client = reqwest::Client::builder()
-            .timeout(std::time::Duration::from_secs(10))
-            .build()
+        let snap = self.snapshot();
+        let key = snap.cfg.llm.api_key.clone();
+        let models = pl_llm::probe_with(&self.http, &snap.cfg.llm.base_url, key.as_deref())
+            .await
             .map_err(|e| e.to_string())?;
-        let mut req = client.get(&url);
-        if let Some(key) = self.cfg.llm.api_key.as_deref() {
-            req = req.bearer_auth(key);
-        }
-        let resp = req.send().await.map_err(|e| format!("{url}: {e}"))?;
-        let status = resp.status();
-        let body = resp.text().await.map_err(|e| e.to_string())?;
-        if !status.is_success() {
-            return Err(format!(
-                "{url} returned {status}: {}",
-                &body[..body.len().min(200)]
-            ));
-        }
-        let parsed: Value = serde_json::from_str(&body).map_err(|e| format!("{url}: {e}"))?;
-        Ok(parsed.get("data").cloned().unwrap_or(parsed))
+        Ok(Value::Array(
+            models
+                .into_iter()
+                .map(|id| json!({"id": id}))
+                .collect::<Vec<_>>(),
+        ))
     }
 
-    fn config(&self) -> &Config {
-        &self.cfg
+    async fn test_printer(&self, url: &str, api_key: Option<String>) -> Value {
+        if let Err(e) = check_base_url(url) {
+            return json!({"url": url, "ok": false, "problem": e});
+        }
+        let printer = pl_printers::scratch_printer(url, api_key.filter(|k| !k.trim().is_empty()));
+        let h =
+            pl_printers::health(&pl_printers::Http::with_client(self.http.clone()), &printer).await;
+        let mut v = health_json(&h);
+        v["url"] = json!(printer.base_url());
+        // A reachable Moonraker with no files is a valid answer and worth saying:
+        // it means the URL is right and the gcodes directory is empty.
+        if h.ok() {
+            let files = pl_printers::list_gcodes(
+                &pl_printers::Http::with_client(self.http.clone()),
+                &printer,
+            )
+            .await;
+            v["gcode_files"] = json!(files.len());
+        }
+        v
     }
+
+    async fn test_llm(
+        &self,
+        base_url: &str,
+        api_key: Option<String>,
+        model: Option<String>,
+    ) -> Value {
+        if let Err(e) = check_base_url(base_url) {
+            return json!({"base_url": base_url, "ok": false, "problem": e});
+        }
+        let key = api_key.filter(|k| !k.trim().is_empty());
+        let mut out = json!({
+            "base_url": base_url,
+            "responses_url": responses_url_of(base_url),
+            "key_used": key.is_some(),
+        });
+        match pl_llm::probe_with(&self.http, base_url, key.as_deref()).await {
+            Ok(models) => {
+                let offered = match &model {
+                    Some(m) => pl_llm::offers(&models, m),
+                    None => true,
+                };
+                out["ok"] = json!(offered);
+                out["models"] = json!(models.iter().take(50).collect::<Vec<_>>());
+                out["count"] = json!(models.len());
+                if let Some(m) = &model {
+                    out["model"] = json!(m);
+                    if !offered {
+                        out["problem"] = json!(format!("{m:?} is not offered by this endpoint"));
+                    }
+                }
+            }
+            Err(e) => {
+                out["ok"] = json!(false);
+                out["problem"] = json!(e.to_string());
+            }
+        }
+        out
+    }
+
+    fn settings(&self) -> Value {
+        let reg = self.registry();
+        let mut v = settings_json(&reg.config);
+        v["provenance"] = reg.provenance();
+        v["overlay"] = reg.overlay_redacted();
+        v["overlay_path"] = json!(reg.overlay_display());
+        v["config_file"] = reg
+            .file_path
+            .as_ref()
+            .map(|p| Value::String(p.display().to_string()))
+            .unwrap_or(Value::Null);
+        v["has_saved_settings"] = json!(reg.has_saved());
+        v
+    }
+
+    fn save_settings(&self, patch: Overlay) -> Result<Value, Error> {
+        let mut reg = self
+            .registry
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        reg.save(patch)
+            .map_err(|e| Error::BadRequest(e.to_string()))?;
+        let mut v = settings_json(&reg.config);
+        v["provenance"] = reg.provenance();
+        v["overlay"] = reg.overlay_redacted();
+        v["overlay_path"] = json!(reg.overlay_display());
+        v["has_saved_settings"] = json!(reg.has_saved());
+        drop(reg);
+        tracing::info!(overlay = %self.registry().overlay_display(), "settings saved");
+        Ok(v)
+    }
+
+    fn reset_settings(&self) -> Result<Value, Error> {
+        let mut reg = self
+            .registry
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        reg.reset().map_err(|e| Error::BadRequest(e.to_string()))?;
+        let mut v = settings_json(&reg.config);
+        v["provenance"] = reg.provenance();
+        v["overlay"] = reg.overlay_redacted();
+        v["overlay_path"] = json!(reg.overlay_display());
+        v["has_saved_settings"] = json!(false);
+        Ok(v)
+    }
+
+    fn config(&self) -> Config {
+        self.registry().config.clone()
+    }
+}
+
+/// Most job-history records a text search will page through.
+const HISTORY_SEARCH_MAX: usize = 200;
+
+/// Same rule as [`pl_config::Config`]'s URL check, for values typed into the
+/// console before they reach it.
+fn check_base_url(url: &str) -> Result<(), String> {
+    let trimmed = url.trim();
+    for scheme in ["http://", "https://"] {
+        if trimmed
+            .strip_prefix(scheme)
+            .is_some_and(|host| !host.trim_end_matches('/').is_empty() && !host.contains('/'))
+        {
+            return Ok(());
+        }
+    }
+    // A trailing path is allowed only for the version prefix a Responses API
+    // endpoint actually carries.
+    let rest = trimmed
+        .strip_prefix("http://")
+        .or_else(|| trimmed.strip_prefix("https://"))
+        .unwrap_or(trimmed);
+    let host_ok = rest
+        .split_once('/')
+        .map_or_else(|| !rest.is_empty(), |(h, _)| !h.is_empty());
+    if trimmed.starts_with("http") && host_ok && trimmed.matches('/').count() <= 3 {
+        return Ok(());
+    }
+    Err(format!(
+        "{trimmed:?} is not a base URL: expected http://host:port or http://host:port/v1"
+    ))
+}
+
+/// The endpoint a given base would be asked, for display in the console.
+fn responses_url_of(base: &str) -> String {
+    let b = base.trim().trim_end_matches('/');
+    if b.ends_with("/responses") {
+        b.to_string()
+    } else if b.ends_with("/v1") {
+        format!("{b}/responses")
+    } else {
+        format!("{b}/v1/responses")
+    }
+}
+
+/// The config as JSON for the console: printers, model, limits — no secrets.
+pub fn settings_json(cfg: &Config) -> Value {
+    json!({
+        "printers": cfg.printers.iter().map(|p| json!({
+            "name": p.name,
+            "label": p.display(),
+            "url": p.url,
+            "gcodes_root": p.gcodes_root,
+            "nozzle_mm": p.nozzle_mm,
+            "layer_height_mm": p.layer_height_mm,
+            "filament_diameter_mm": p.filament_diameter_mm,
+            "ceiling_mm3_s": cfg.ceiling_for(p).0,
+            "ceiling_measured": cfg.ceiling_for(p).1,
+            "allow_print_start": p.allow_print_start,
+            "api_key_set": p.api_key.is_some(),
+        })).collect::<Vec<_>>(),
+        "llm": {
+            "base_url": cfg.llm.base_url,
+            "model": cfg.llm.model,
+            "responses_url": cfg.llm.responses_url(),
+            "api_key_set": cfg.llm.api_key.is_some(),
+            "samples": cfg.llm.samples,
+            "temperature": cfg.llm.temperature,
+            "max_output_tokens": cfg.llm.max_output_tokens,
+            "timeout_secs": cfg.llm.timeout_secs,
+            "send_images": cfg.llm.send_images,
+            "json_schema": cfg.llm.json_schema,
+            "notes": cfg.llm.notes,
+        },
+        "web": {
+            "bind": cfg.web.bind,
+            "max_images": cfg.web.max_images,
+            "max_image_bytes": cfg.web.max_image_bytes,
+            "max_gcode_bytes": cfg.web.max_gcode_bytes,
+            "record_path": cfg.web.record_path,
+            "save_images": cfg.web.save_images,
+        },
+        "version": env!("CARGO_PKG_VERSION"),
+    })
 }
 
 /// Shared handler state. Cloning is cheap: one `Arc` bump per request.
@@ -285,6 +593,16 @@ pub fn router<B: Backend>(app: App<B>) -> Router {
         .route("/api/catalog", get(catalog_route))
         .route("/api/printers", get(printers))
         .route("/api/printers/{name}/files", get(files))
+        .route("/api/printers/{name}/history", get(history_route))
+        // PUT is canonical; POST is accepted because proxies and `curl -d` make
+        // POST the reflex, and a settings save is idempotent either way.
+        .route(
+            "/api/settings",
+            get(settings_route).put(settings_put).post(settings_put),
+        )
+        .route("/api/settings/reset", post(settings_reset))
+        .route("/api/settings/test/printer", post(test_printer_route))
+        .route("/api/settings/test/llm", post(test_llm_route))
         .route("/api/printers/{name}/start", post(start))
         .route("/api/doctor", get(doctor))
         .route("/api/diagnose", post(diagnose))
@@ -481,9 +799,8 @@ async fn start<B: Backend>(
     Path(name): Path<String>,
     Json(body): Json<StartRequest>,
 ) -> Result<Json<Value>, Error> {
-    let printer = app
-        .backend
-        .config()
+    let cfg = app.backend.config();
+    let printer = cfg
         .printer(&name)
         .ok_or_else(|| Error::NotFound(format!("no printer {name:?}")))?;
     if !printer.allow_print_start {
@@ -508,7 +825,7 @@ async fn doctor<B: Backend>(State(app): State<App<B>>) -> Json<Value> {
     let printers = app.backend.health_all().await;
     let llm = app.backend.probe_llm().await;
     let evidence = json!({
-        "instructions_bytes": pl_diagnose::instructions(cfg).len(),
+        "instructions_bytes": pl_diagnose::instructions(&cfg).len(),
         "catalog_settings": pl_orca::catalog().len(),
         "samples": cfg.llm.samples,
         "images": cfg.llm.send_images,
@@ -526,6 +843,86 @@ async fn doctor<B: Backend>(State(app): State<App<B>>) -> Json<Value> {
         "prompt": evidence,
         "record": cfg.web.record_path,
     }))
+}
+
+// ---------------------------------------------------------------------------
+// Console: settings, history, connection tests
+// ---------------------------------------------------------------------------
+
+#[derive(Deserialize)]
+struct HistoryQuery {
+    /// How many jobs to return. Default 5: the question is "which of my last few
+    /// prints is this?", not "show me the archive".
+    #[serde(default)]
+    limit: Option<usize>,
+    /// Cursor for "load more".
+    #[serde(default)]
+    offset: Option<usize>,
+    /// Substring filter on the filename.
+    #[serde(default)]
+    q: Option<String>,
+}
+
+async fn history_route<B: Backend>(
+    State(app): State<App<B>>,
+    Path(name): Path<String>,
+    Query(q): Query<HistoryQuery>,
+) -> Result<Json<Value>, Error> {
+    let limit = q.limit.unwrap_or(5).clamp(1, 50);
+    let offset = q.offset.unwrap_or(0);
+    Ok(Json(app.backend.history(&name, limit, offset, q.q).await?))
+}
+
+async fn settings_route<B: Backend>(State(app): State<App<B>>) -> Json<Value> {
+    Json(app.backend.settings())
+}
+
+/// What the console may send. Absent fields are left alone; `api_key: ""` clears.
+pub type SettingsPatch = Overlay;
+
+async fn settings_put<B: Backend>(
+    State(app): State<App<B>>,
+    Json(patch): Json<SettingsPatch>,
+) -> Result<Json<Value>, Error> {
+    Ok(Json(app.backend.save_settings(patch)?))
+}
+
+async fn settings_reset<B: Backend>(State(app): State<App<B>>) -> Result<Json<Value>, Error> {
+    Ok(Json(app.backend.reset_settings()?))
+}
+
+#[derive(Deserialize)]
+struct PrinterTest {
+    url: String,
+    #[serde(default)]
+    api_key: Option<String>,
+}
+
+async fn test_printer_route<B: Backend>(
+    State(app): State<App<B>>,
+    Json(body): Json<PrinterTest>,
+) -> Json<Value> {
+    Json(app.backend.test_printer(&body.url, body.api_key).await)
+}
+
+#[derive(Deserialize)]
+struct LlmTest {
+    base_url: String,
+    #[serde(default)]
+    api_key: Option<String>,
+    #[serde(default)]
+    model: Option<String>,
+}
+
+async fn test_llm_route<B: Backend>(
+    State(app): State<App<B>>,
+    Json(body): Json<LlmTest>,
+) -> Json<Value> {
+    Json(
+        app.backend
+            .test_llm(&body.base_url, body.api_key, body.model)
+            .await,
+    )
 }
 
 // ---------------------------------------------------------------------------
@@ -565,6 +962,10 @@ pub struct DiagnoseRequest {
     /// Photos.
     #[serde(default)]
     pub images: Vec<ImageJson>,
+    /// The job the photos came from, when the picker was used. Sent back
+    /// verbatim into the evidence, which is what makes a report auditable later.
+    #[serde(default)]
+    pub source: Option<PrintSource>,
 }
 
 impl DiagnoseRequest {
@@ -618,6 +1019,7 @@ impl DiagnoseRequest {
             program: self.gcode,
             notes: self.notes,
             images,
+            source: self.source,
         })
     }
 }
@@ -644,7 +1046,7 @@ async fn diagnose<B: Backend>(
     Json(body): Json<DiagnoseRequest>,
 ) -> Result<Json<Value>, Error> {
     let cfg = app.backend.config();
-    let ask = body.into_ask(cfg)?;
+    let ask = body.into_ask(&cfg)?;
     let report = app.backend.diagnose(&ask).await?;
     Ok(Json(report.to_json()))
 }
@@ -711,6 +1113,7 @@ async fn diagnose_upload<B: Backend>(
             program,
             notes,
             images,
+            source: None,
         })
         .await?;
     Ok(Json(report.to_json()))
@@ -750,6 +1153,7 @@ mod tests {
         let b64 = base64::engine::general_purpose::STANDARD.encode(png);
         for data in [b64.clone(), format!("data:image/png;base64,{b64}")] {
             let ask = DiagnoseRequest {
+                source: None,
                 printer: Some("a".into()),
                 filename: Some("x.gcode".into()),
                 notes: None,
@@ -793,6 +1197,7 @@ mod tests {
         assert!(msg.contains("invoice.pdf"), "{msg}");
 
         let too_many = DiagnoseRequest {
+            source: None,
             images: vec![
                 ImageJson {
                     name: "a.jpg".into(),

@@ -163,6 +163,7 @@ pub fn diagnose_cmd(args: &[String]) -> Result<(), String> {
                 llm: ResponsesApi::new(cfg.llm.clone()),
             };
             let ask = Ask {
+                source: None,
                 printer: printer.clone(),
                 filename: if program_from_is_local(args) {
                     flag(args, "--on-printer")

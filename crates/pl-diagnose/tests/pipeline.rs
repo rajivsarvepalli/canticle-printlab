@@ -175,6 +175,7 @@ async fn a_file_and_two_photos_become_a_validated_change_list() {
             program: None,
             notes: Some("started at layer 2 after the filament change".into()),
             images: images(2),
+            source: None,
         })
         .await
         .expect("diagnosis");
@@ -506,4 +507,103 @@ async fn a_pasted_program_needs_no_printer_at_all() {
         "two Z increases, two layers"
     );
     assert_eq!(report.diagnosis.agreement.usable, 1);
+}
+
+#[tokio::test]
+async fn the_selected_print_job_becomes_evidence_the_model_sees() {
+    let mr = FakeMoonraker::default();
+    let llm = Scripted::answering(vec![suggestion("layer_shift", 0.6, "layer_shift_mm", 2.0)]);
+    let engine = Engine {
+        cfg: config(1),
+        moonraker: mr,
+        llm: &llm,
+    };
+    let job = pl_printers::PrintJob {
+        job_id: "job_42".into(),
+        filename: "benchy.gcode".into(),
+        status: "error".into(),
+        exists: true,
+        start_time: 1_766_000_000.0,
+        end_time: 1_766_021_600.0,
+        print_duration: 21_000.0,
+        total_duration: 21_600.0,
+        filament_mm: 8123.0,
+        layer_height: 0.2,
+        first_layer_height: 0.24,
+        layer_count: 214.0,
+        object_height: 43.0,
+        message: Some("Move out of range".into()),
+    };
+    let report = engine
+        .diagnose(&Ask {
+            printer: Some("voron".into()),
+            filename: Some(job.filename.clone()),
+            source: Some(pl_diagnose::PrintSource::from_job(&job)),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+
+    let src = &report.evidence["source"];
+    assert_eq!(src["job_id"], "job_42");
+    assert_eq!(src["status"], "error");
+    assert_eq!(src["message"], "Move out of range");
+
+    let sent = llm.requests();
+    let user = sent[0]["input"][0]["content"][0]["text"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert!(
+        user.contains("## The print these photos came from"),
+        "the context needs its own heading: {user}"
+    );
+    assert!(
+        user.contains("Move out of range"),
+        "Klipper's own words: {user}"
+    );
+    assert!(user.contains("5.8 h"), "durations are evidence: {user}");
+    assert!(user.contains("214 expected layers"), "{user}");
+    assert!(
+        report.record(&[]).to_string().contains("job_42"),
+        "the ledger line must be traceable to one print"
+    );
+}
+
+#[tokio::test]
+async fn a_completed_job_adds_context_without_claiming_a_failure() {
+    let mut job = pl_printers::PrintJob {
+        job_id: "job_1".into(),
+        filename: "ok.gcode".into(),
+        status: "completed".into(),
+        exists: true,
+        start_time: 0.0,
+        end_time: 0.0,
+        print_duration: 60.0,
+        total_duration: 60.0,
+        filament_mm: 0.0,
+        layer_height: 0.0,
+        first_layer_height: 0.0,
+        layer_count: 0.0,
+        object_height: 0.0,
+        message: None,
+    };
+    let src = pl_diagnose::PrintSource::from_job(&job);
+    let text = src.describe();
+    assert_eq!(
+        text, "status completed, printed for 60 s",
+        "a minute-long print must not be reported as 0.0 h: {text}"
+    );
+    assert!(src.ended_at.is_none() && src.started_at.is_none());
+    job.status = "in_progress".into();
+    let src = pl_diagnose::PrintSource::from_job(&job);
+    let engine_cfg = config(1);
+    let ev = pl_diagnose::evidence_from(
+        &pl_gcode::features::analyze(SAMPLE_GCODE, &pl_gcode::Extruder::default(), None),
+        SAMPLE_GCODE.len(),
+        None,
+        None,
+    );
+    assert!(ev.source.is_none(), "evidence starts without a source");
+    let _ = (src, engine_cfg);
 }

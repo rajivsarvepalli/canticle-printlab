@@ -13,7 +13,11 @@ open http://localhost:8130
 The web service runs on any host that can see your printers; the model can live
 somewhere else entirely (any OpenAI-compatible **Responses API** — llama.cpp,
 Ollama, LM Studio, vLLM, or a gateway — with a base URL and an optional API key).
-Multiple printers, one config file or one environment variable.
+Multiple printers, mobile-friendly. And once it is up, the **console in the
+browser** configures both: model endpoint, key, and the printer fleet, each with a
+*test connection* button, saved to `data/settings.json` and applied without a
+restart. The config file and environment still work and win on a fresh container —
+the page tells you where every value came from, and reset falls back.
 [`docs/SERVICE.md`](docs/SERVICE.md) is the deployment and API reference.
 
 The premise, unchanged, still governs everything:
@@ -34,6 +38,11 @@ Read [`docs/DESIGN.md`](docs/DESIGN.md) for the reasoning,
 [`docs/DATA.md`](docs/DATA.md) for the schemas.
 
 ## What you get back
+
+Pick a printer from a searchable dropdown, pick the print from its history (the
+last five, searchable, "load more") or any file in `gcodes/`, drop photos, add what
+you noticed. The job you picked is part of the evidence: status, how long it ran,
+and Klipper's own failure text — which outranks an interpretation of a photograph.
 
 ```jsonc
 // POST /api/diagnose → 200 OK   (keys asserted by crates/pl-web/tests/api.rs)
@@ -114,7 +123,7 @@ printer, no camera, and no API key.
 ## Try the parts
 
 ```sh
-cargo run --bin printlab -- serve                      # the website
+cargo run --bin printlab -- serve                      # the website + console
 cargo run --bin printlab -- doctor                     # can I reach anything?
 cargo run --bin printlab -- diagnose --gcode f.gcode --image a.jpg --printer voron
 cargo run --bin printlab -- diagnose --gcode f.gcode --no-llm   # evidence only
@@ -122,7 +131,7 @@ cargo run --bin printlab -- orca --key flow            # resolve a setting name
 cargo run --bin printlab -- features examples/patterns/corner_grid.gcode --flow-ceiling 8
 cargo run --bin printlab -- sweep line-width --out /tmp/strip.gcode
 cargo run --bin printlab -- plan
-cargo test --workspace                                 # 168 tests, no hardware
+cargo test --workspace                                 # 198 tests, no hardware
 ./scripts/smoke.sh
 ```
 
