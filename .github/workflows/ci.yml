@@ -38,6 +38,10 @@ jobs:
         with:
           context: .
           push: false
+          # Without `load` the image stays in the BuildKit cache and the step
+          # below cannot `docker run` it — CI fails with "pull access denied",
+          # which reads like a registry problem and is not one.
+          load: true
           tags: canticle-printlab:ci
           cache-from: type=gha
           cache-to: type=gha,mode=max
