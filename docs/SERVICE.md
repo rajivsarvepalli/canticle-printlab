@@ -195,9 +195,32 @@ location /printlab/ {
 }
 ```
 
-Config precedence is **environment > file**, and a secret referenced by
-`api_key_env` is resolved at load and never echoed: `/api/config` and
-`/api/doctor` report `api_key_set: true` instead of the key.
+Config precedence is **saved console settings > environment > file > defaults**
+([§4a](#4a-configuring-it-from-the-browser)), and both `printlab doctor` and the
+settings page name which one won for every field. A secret referenced by
+`api_key_env` is resolved at load, and no read route echoes it: `/api/config`,
+`/api/settings` and `/api/doctor` report `api_key_set: true` instead.
+
+#### ufw will not gate this port
+
+Docker publishes a port by installing its own DNAT and FORWARD rules, and ufw's
+deny rules live in the INPUT chain those packets never reach. So `ufw deny
+8130/tcp` — and `ufw allow 8130/tcp` — both do nothing: the console is reachable
+from the LAN either way. Docker bypasses ufw for published ports, not the other way
+round. The real options are a trusted network, loopback plus a proxy (map the port
+as `127.0.0.1:8130:8130`), or filtering in `DOCKER-USER`, the one chain Docker
+leaves alone:
+
+```bash
+# one rule: refuse 8130 from anywhere but this subnet. `eth0` and the net are
+# yours; DOCKER-USER contents survive `docker restart` but not a reboot unless
+# you persist them (iptables-persistent), and Docker recreates the chain itself.
+sudo iptables -I DOCKER-USER 1 -i eth0 '!' -s 192.168.8.0/24 -p tcp --dport 8130 -j DROP
+```
+
+`network_mode: host` is the exception, and the reason the compose file warns about
+it: then there is no DNAT, the service listens in the host's own namespace, and ufw
+is in its INPUT path — there, an allow rule genuinely is needed.
 
 ## 5. HTTP API
 
