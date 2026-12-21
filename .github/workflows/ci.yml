@@ -78,3 +78,34 @@ jobs:
           curl -fsS http://127.0.0.1:18130/ | grep -q 'id="diagnose"'
           curl -fsS http://127.0.0.1:18130/api/config | grep -q '"model":"ci"'
           docker rm -f pl
+      # The web console is a feature, and its storage is a bind-mounted host
+      # directory. Run as the caller's uid — which is what .env is told to do —
+      # and save. A wrong user or a root-owned mount shows up here as a 500, and
+      # nowhere in a health check.
+      - name: the console can write a mounted data dir
+        run: |
+          set -x
+          host=$(mktemp -d)
+          docker run -d --name plc --user "$(id -u):$(id -g)" \
+            -v "$host:/app/data" \
+            -e PRINTLAB_PRINTERS=ci=http://127.0.0.1:1 \
+            -e PRINTLAB_LLM_BASE_URL=http://127.0.0.1:1/v1 \
+            -e PRINTLAB_MODEL=before \
+            -p 18131:8130 canticle-printlab:ci serve
+          for i in $(seq 1 30); do
+            curl -fsS http://127.0.0.1:18131/healthz >/dev/null 2>&1 && break
+            sleep 1
+          done
+          curl -fsS -X POST http://127.0.0.1:18131/api/settings \
+            -H 'content-type: application/json' \
+            -d '{"llm":{"base_url":"http://127.0.0.1:1/v1","model":"after","api_key":"sk-ci-stays-on-the-host"}}' >/dev/null
+          docker logs plc || true
+          curl -fsS http://127.0.0.1:18131/api/config | grep -q '"model":"after"'
+          test -s "$host/settings.json" || { echo "the overlay never reached the host"; exit 1; }
+          [ "$(stat -c '%u' "$host/settings.json")" = "$(id -u)" ] || { echo "the overlay is owned by the wrong uid"; exit 1; }
+          if curl -fsS http://127.0.0.1:18131/api/settings | grep -q 'sk-ci-stays-on-the-host'; then
+            echo "FAIL: the saved key came back over HTTP"
+            exit 1
+          fi
+          docker rm -f plc
+          rm -rf "$host"

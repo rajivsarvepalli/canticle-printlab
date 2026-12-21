@@ -4,23 +4,31 @@
 #   docker compose up -d --build
 #   open http://localhost:8130
 #
-# Two things people get caught by, both spelled out below:
+# Three things people get caught by, all spelled out below:
 #   * `*.local` (mDNS) does not resolve inside a bridge network on Linux. Use an
 #     IP, or switch to network_mode: host.
 #   * A model server on the *same* host as this container is reached at
 #     host.docker.internal (mapped below), never at 127.0.0.1.
+#   * `./data` is where the web console saves. The image runs as uid 10001, so a
+#     host directory Docker creates for the mount is owned by root and the console
+#     cannot write it. Set PRINTLAB_UID/PRINTLAB_GID to your own ids in .env and
+#     the container writes as you — no sudo, and you can `cat` those files after.
 services:
   printlab:
     build: .
     image: canticle-printlab:latest
     container_name: printlab
     restart: unless-stopped
+    # The image's own user (10001) cannot write a host directory it does not own.
+    user: "${PRINTLAB_UID:-10001}:${PRINTLAB_GID:-10001}"
     ports:
       - "${PRINTLAB_PORT:-8130}:8130"
     environment:
       # Either the mounted file or these variables; the variables win when both
       # are set, because that is the point of putting them here.
-      PRINTLAB_CONFIG: /config/printlab.json
+      # Optional fleet file. ./config is mounted read-only at /config. A value
+      # that points at nothing is reported at startup rather than ignored.
+      PRINTLAB_CONFIG: ${PRINTLAB_CONFIG:-/config/printlab.json}
       PRINTLAB_PRINTERS: ${PRINTLAB_PRINTERS:-}
       PRINTLAB_LLM_BASE_URL: ${PRINTLAB_LLM_BASE_URL:?set PRINTLAB_LLM_BASE_URL in .env}
       PRINTLAB_LLM_API_KEY: ${PRINTLAB_LLM_API_KEY:-}

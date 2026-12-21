@@ -49,10 +49,8 @@ pub fn config_from_args(args: &[String]) -> Result<Config, String> {
 
 /// Where a config file may live, in the order it is tried.
 fn config_candidates() -> Vec<std::path::PathBuf> {
-    ["PRINTLAB_CONFIG"]
-        .iter()
-        .filter_map(|k| std::env::var(k).ok())
-        .map(std::path::PathBuf::from)
+    env_config_path(&|k| std::env::var(k).ok())
+        .into_iter()
         .chain(
             ["config/printlab.json", "printlab.json"]
                 .iter()
@@ -64,6 +62,17 @@ fn config_candidates() -> Vec<std::path::PathBuf> {
                 .map(|h| std::path::PathBuf::from(h).join(".config/printlab/printlab.json")),
         )
         .collect()
+}
+
+/// `$PRINTLAB_CONFIG` as a path, when it names one.
+///
+/// Blank counts as unset: a compose file sets its variables unconditionally, and
+/// `PRINTLAB_CONFIG=` in `.env` means "not here", not "the empty path".
+fn env_config_path(get: &dyn Fn(&str) -> Option<String>) -> Option<std::path::PathBuf> {
+    get("PRINTLAB_CONFIG")
+        .map(|v| v.trim().to_owned())
+        .filter(|v| !v.is_empty())
+        .map(std::path::PathBuf::from)
 }
 
 /// The config file to read: `--config PATH`, then `$PRINTLAB_CONFIG`, then the
@@ -82,6 +91,17 @@ fn config_path(args: &[String]) -> Result<Option<std::path::PathBuf>, String> {
             return Err(format!("no config file at {}", p.display()));
         }
         return Ok(Some(p));
+    }
+    // A named file that is not there is usually a mount that did not happen. Not
+    // fatal — the environment may be a complete config on its own — but said out
+    // loud, because the quiet version is a container talking to the wrong fleet.
+    if let Some(explicit) = env_config_path(&|k| std::env::var(k).ok()) {
+        if !explicit.exists() {
+            eprintln!(
+                "warning: PRINTLAB_CONFIG={} is not there; falling back to the other places and the environment",
+                explicit.display()
+            );
+        }
     }
     Ok(config_candidates().into_iter().find(|p| p.exists()))
 }
@@ -336,4 +356,38 @@ fn init_tracing() {
         .with_env_filter(filter)
         .with_target(false)
         .try_init();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::env_config_path;
+    use std::path::PathBuf;
+
+    /// A stand-in for the process environment, so the decision is tested without
+    /// `set_var` (which races every other test in the binary).
+    fn env(pairs: &[(&str, &str)]) -> impl Fn(&str) -> Option<String> {
+        let owned: Vec<(String, String)> = pairs
+            .iter()
+            .map(|(k, v)| (k.to_string(), v.to_string()))
+            .collect();
+        move |k| {
+            owned
+                .iter()
+                .find(|(key, _)| key == k)
+                .map(|(_, v)| v.clone())
+        }
+    }
+
+    #[test]
+    fn a_blank_env_config_path_means_unset() {
+        assert_eq!(env_config_path(&env(&[])), None);
+        assert_eq!(env_config_path(&env(&[("PRINTLAB_CONFIG", "")])), None);
+        assert_eq!(env_config_path(&env(&[("PRINTLAB_CONFIG", "  ")])), None);
+        assert_eq!(
+            env_config_path(&env(&[("PRINTLAB_CONFIG", "/config/printlab.json")])),
+            Some(PathBuf::from("/config/printlab.json"))
+        );
+        // Some other variable must not be mistaken for it.
+        assert_eq!(env_config_path(&env(&[("PRINTLAB_MODEL", "x")])), None);
+    }
 }
