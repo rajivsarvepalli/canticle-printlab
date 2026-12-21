@@ -25,8 +25,11 @@ COPY crates/pl-printers/Cargo.toml crates/pl-printers/
 COPY crates/pl-web/Cargo.toml crates/pl-web/
 COPY crates/printlab/Cargo.toml crates/printlab/
 
-# Stub sources so the dependency graph resolves, then fetch. Real code arrives
-# with the next COPY.
+# Stub sources so the dependency graph resolves, then fetch. The real code
+# arrives with the next COPY, and `touch` makes it newer than these stubs:
+# `COPY` preserves mtimes, so without it cargo considers the stub build fresh,
+# "succeeds" in one second, and the image ships a `printlab` that is literally
+# `fn main() {}` — exits 0, prints nothing, and only fails at the health check.
 RUN mkdir -p /tmp/stub/src && printf 'fn main() {}\n' > /tmp/stub/src/main.rs \
     && for d in crates/*/; do mkdir -p "$d/src" && : > "$d/src/lib.rs"; done \
     && mkdir -p crates/printlab/src crates/pl-web/static \
@@ -34,9 +37,13 @@ RUN mkdir -p /tmp/stub/src && printf 'fn main() {}\n' > /tmp/stub/src/main.rs \
     && : > crates/pl-web/static/index.html \
     && cargo fetch --locked
 
+COPY crates crates
+RUN find crates -type f -exec touch {} +
+
 RUN --mount=type=cache,target=/usr/local/cargo/registry \
     --mount=type=cache,target=/src/target \
     cargo build --release --locked --bin printlab \
+    && ./target/release/printlab help | grep -q COMMANDS \
     && cp /src/target/release/printlab /printlab
 
 FROM debian:bookworm-slim AS runtime
