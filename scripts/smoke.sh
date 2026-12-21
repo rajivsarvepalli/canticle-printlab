@@ -113,7 +113,13 @@ if curl -fsS "http://127.0.0.1:${PORT}/api/settings" | grep -q 'sk-saved'; then
     echo "  FAIL: a saved key came back over HTTP"; exit 1
 fi
 [ -f "$SETTINGS" ] || { echo "  FAIL: the overlay was not written"; exit 1; }
-perms=$(stat -f '%Lp' "$SETTINGS" 2>/dev/null || stat -c '%a' "$SETTINGS")
+# `stat -f` means "filesystem stats" on GNU coreutils and "the file" on BSD, so
+# the two have to be chosen by OS rather than tried in sequence.
+if [ "$(uname)" = "Darwin" ]; then
+    perms=$(stat -f '%Lp' "$SETTINGS")
+else
+    perms=$(stat -c '%a' "$SETTINGS")
+fi
 [ "$perms" = "600" ] || { echo "  FAIL: settings file is mode $perms, want 600"; exit 1; }
 # A rejected save must leave the running config alone.
 code=$(curl -s -o /dev/null -w '%{http_code}' -X POST "http://127.0.0.1:${PORT}/api/settings" \
