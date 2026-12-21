@@ -45,16 +45,29 @@ jobs:
           tags: canticle-printlab:ci
           cache-from: type=gha
           cache-to: type=gha,mode=max
-      # The health check has to work in the image, since compose depends on it.
+      # The binary must run at all before anything else is interesting.
+      - name: the binary runs
+        run: |
+          docker run --rm --entrypoint sh canticle-printlab:ci -c 'ldd /usr/local/bin/printlab; printlab help' | tail -20
       - name: health check inside the image
         run: |
-          docker run --rm -d --name pl -e PRINTLAB_PRINTERS=ci=http://127.0.0.1:1 \
-            -e PRINTLAB_LLM_BASE_URL=http://127.0.0.1:1/v1 -e PRINTLAB_MODEL=ci \
+          set -x
+          docker run -d --name pl \
+            -e PRINTLAB_PRINTERS=ci=http://127.0.0.1:1 \
+            -e PRINTLAB_LLM_BASE_URL=http://127.0.0.1:1/v1 \
+            -e PRINTLAB_MODEL=ci \
             -p 18130:8130 canticle-printlab:ci serve
+          ok=
           for i in $(seq 1 30); do
-            if docker exec pl printlab ping http://127.0.0.1:8130/healthz; then ok=1; break; fi
+            if docker exec pl printlab ping http://127.0.0.1:8130/healthz >/dev/null 2>&1; then ok=1; break; fi
+            if [ "$(docker inspect -f '{{.State.Running}}' pl 2>/dev/null)" = "false" ]; then break; fi
             sleep 1
           done
-          [ "${ok:-}" = "1" ] || { docker logs pl; exit 1; }
+          # Logs first, then the verdict: the reason it died is the useful part.
+          docker logs pl || true
+          docker inspect -f 'exit={{.State.ExitCode}} error={{.State.Error}} oom={{.State.OOMKilled}}' pl || true
+          [ -n "$ok" ] || exit 1
           docker exec pl printlab ping http://127.0.0.1:8130/healthz | grep -q 'ok in'
+          curl -fsS http://127.0.0.1:18130/ | grep -q 'id="diagnose"'
+          curl -fsS http://127.0.0.1:18130/api/config | grep -q '"model":"ci"'
           docker rm -f pl
