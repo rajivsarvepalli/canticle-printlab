@@ -127,8 +127,62 @@ fn registry_from_args(args: &[String]) -> Result<Registry, String> {
     Registry::load(file.as_deref(), &overlay, |k| std::env::var(k).ok()).map_err(|e| e.to_string())
 }
 
+/// A directory to serve the page from instead of the copy in the binary:
+/// `--static DIR`, else `$PRINTLAB_STATIC_DIR`. For working on the page.
+fn static_dir(args: &[String]) -> Option<String> {
+    flag(args, "--static").or_else(|| {
+        std::env::var("PRINTLAB_STATIC_DIR")
+            .ok()
+            .filter(|v| !v.trim().is_empty())
+    })
+}
+
+fn with_static<B: pl_web::Backend>(app: App<B>, dir: Option<String>) -> App<B> {
+    match dir {
+        Some(dir) => {
+            outln!("  note: serving the page from {dir}, read afresh on every request");
+            app.with_static_dir(dir)
+        }
+        None => app,
+    }
+}
+
+/// `printlab serve --demo`: the page against a built-in printer and a scripted
+/// model. No config is read, no network is touched and nothing is written.
+fn demo_cmd(args: &[String]) -> Result<(), String> {
+    let bind = flag(args, "--bind")
+        .or_else(|| std::env::var("PRINTLAB_BIND").ok())
+        .unwrap_or_else(|| "127.0.0.1:8130".into());
+    let pause_ms = std::env::var("PRINTLAB_DEMO_PAUSE_MS")
+        .ok()
+        .and_then(|v| v.parse::<u64>().ok())
+        .unwrap_or(1400);
+    init_tracing();
+    outln!("  printlab demo on http://{bind} (Ctrl-C to stop)");
+    outln!("  a built-in printer and a scripted model: nothing here is real,");
+    outln!("  nothing is sent anywhere and nothing is written to disk");
+    if bind.starts_with("127.") || bind.starts_with("localhost") {
+        outln!("  to open it from a phone on this network: --bind 0.0.0.0:8130");
+    }
+    let dir = static_dir(args);
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .map_err(|e| format!("runtime: {e}"))?;
+    runtime
+        .block_on(async {
+            let demo = pl_web::demo::Demo::new(std::time::Duration::from_millis(pause_ms));
+            let app = with_static(App::new(demo), dir);
+            pl_web::serve_at(app, &bind).await
+        })
+        .map_err(|e| format!("bind {bind}: {e}"))
+}
+
 /// Bind the web service and serve until interrupted.
 pub fn serve_cmd(args: &[String]) -> Result<(), String> {
+    if args.iter().any(|a| a == "--demo") {
+        return demo_cmd(args);
+    }
     let mut reg = registry_from_args(args)?;
     let mut cfg = reg.config.clone();
     if let Some(bind) = flag(args, "--bind") {
@@ -174,9 +228,10 @@ pub fn serve_cmd(args: &[String]) -> Result<(), String> {
         .enable_all()
         .build()
         .map_err(|e| format!("runtime: {e}"))?;
+    let dir = static_dir(args);
     runtime
         .block_on(async {
-            let app = App::new(Live::new(reg));
+            let app = with_static(App::new(Live::new(reg)), dir);
             if let Err(e) = pl_web::serve(app).await {
                 eprintln!("error: bind {}: {e}", cfg.web.bind);
                 return Err(());

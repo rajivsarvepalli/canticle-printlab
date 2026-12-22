@@ -130,7 +130,26 @@ pub fn diagnose_cmd(args: &[String]) -> Result<(), String> {
     // without spending a minute on a GPU.
     if args.iter().any(|a| a == "--no-llm") {
         let printer = flag(args, "--printer").and_then(|n| cfg.printer(&n));
-        let ev = digest(&program, printer, ceiling_for(args, &cfg, printer));
+        let mut ev = digest(&program, printer, ceiling_for(args, &cfg, printer));
+        ev.notes = flag(args, "--notes");
+        ev.image_count = images.len();
+        ev.images_delivered = cfg.llm.send_images && !images.is_empty();
+        // `--prompt` goes one step further than the evidence: the words
+        // themselves, exactly as a model would be handed them.
+        if args.iter().any(|a| a == "--prompt") {
+            let instructions = pl_diagnose::instructions(&cfg);
+            let user = pl_diagnose::user_text(&ev);
+            outln!("{instructions}");
+            outln!("---- user turn ----");
+            outln!("{user}");
+            eprintln!(
+                "instructions {} bytes, user turn {} bytes; the file itself is {}",
+                instructions.len(),
+                user.len(),
+                program.len()
+            );
+            return Ok(());
+        }
         let json = serde_json::to_value(&ev).map_err(|e| e.to_string())?;
         outln!(
             "{}",

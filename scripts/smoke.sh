@@ -104,6 +104,35 @@ curl -fsS "http://127.0.0.1:${PORT}/" | grep -q 'id="view-settings"'
 curl -fsS "http://127.0.0.1:${PORT}/" | grep -q 'id="printer-list"'
 curl -fsS "http://127.0.0.1:${PORT}/" | grep -q 'id="prints"'
 
+echo "page: what a phone needs is served, and the browser is told to run nothing else"
+curl -fsS "http://127.0.0.1:${PORT}/" | grep -q 'width=device-width'
+curl -fsS "http://127.0.0.1:${PORT}/manifest.webmanifest" | grep -q '"display"'
+curl -fsS "http://127.0.0.1:${PORT}/icon.svg" | grep -q '<svg'
+curl -fsS "http://127.0.0.1:${PORT}/app.js" | grep -q 'api/jobs'
+curl -fsS "http://127.0.0.1:${PORT}/api/method" | grep -q '"numbers_first"'
+headers=$(curl -fsS -D - -o /dev/null "http://127.0.0.1:${PORT}/")
+printf '%s' "$headers" | grep -qi "^content-security-policy: default-src 'self'" \
+    || { echo "  FAIL: the page is served without a content security policy"; exit 1; }
+printf '%s' "$headers" | grep -qi '^x-content-type-options: nosniff' \
+    || { echo "  FAIL: no nosniff header"; exit 1; }
+if printf '%s' "$headers" | grep -qi 'unsafe-inline'; then
+    echo "  FAIL: the policy allows inline script or style"; exit 1
+fi
+# A job that cannot reach its model must end as failed, with the status the
+# one-request route gives, and must not stay "running" for a page to wait on.
+job=$(curl -fsS -X POST "http://127.0.0.1:${PORT}/api/jobs" -H 'content-type: application/json' \
+    -d '{"gcode":"G1 X1 F600"}' | grep -o '"id":"job-[^"]*"' | head -n 1 | sed 's/"id":"\(.*\)"/\1/')
+state=running
+for _ in $(seq 1 100); do
+    state=$(curl -fsS "http://127.0.0.1:${PORT}/api/jobs/${job}" | sed 's/.*"status":"\([^"]*\)".*/\1/')
+    [ "$state" = "running" ] || break
+    sleep 0.1
+done
+[ "$state" = "failed" ] || { echo "  FAIL: a job with no model to ask ended as: $state"; exit 1; }
+curl -fsS "http://127.0.0.1:${PORT}/api/jobs/${job}" | grep -q '"http_status":502'
+code=$(curl -s -o /dev/null -w '%{http_code}' "http://127.0.0.1:${PORT}/api/jobs/job-0-0")
+[ "$code" = "404" ] || { echo "  FAIL: an unknown job -> $code"; exit 1; }
+
 echo "console: settings saved from the browser take effect without a restart"
 body=$(printf '{"printers":[{"name":"second","label":"Second","url":"http://127.0.0.1:2","nozzle_mm":0.6,"max_volumetric_speed_mm3_s":18}],"llm":{"base_url":"http://127.0.0.1:1/v1","model":"saved-by-ui","api_key":"sk-saved","samples":5}}')
 curl -fsS -X POST "http://127.0.0.1:${PORT}/api/settings" -H 'content-type: application/json'     -d "$body" | grep -q '"has_saved_settings":true'
@@ -200,6 +229,51 @@ curl -fsS "http://127.0.0.1:${EMPTY_PORT}/api/config" >/dev/null && \
     $BIN ping "http://127.0.0.1:${EMPTY_PORT}/healthz" | grep -q '1 printer(s)'
 kill $EMPTY_SERVER 2>/dev/null || true
 rm -f "$EMPTY" /tmp/printlab-refused.out
+
+echo "demo: the whole flow runs with nothing plugged in, and writes nothing"
+# `serve --demo` is how the page is tried and worked on: a built-in printer, a
+# built-in print that failed, a scripted model. It must go from a job to a
+# report through the same code a real run does, and leave no file behind.
+DEMO_PORT=$((PORT + 11))
+DEMO_DIR=$(mktemp -d /tmp/printlab-demo-XXXXXX)
+( cd "$DEMO_DIR" && exec env -u PRINTLAB_PRINTERS -u PRINTLAB_LLM_BASE_URL -u PRINTLAB_MODEL \
+    -u PRINTLAB_RECORD -u PRINTLAB_SETTINGS PRINTLAB_DEMO_PAUSE_MS=0 \
+    "$BIN_ABS" serve --demo --bind "127.0.0.1:${DEMO_PORT}" >/tmp/printlab-demo.log 2>&1 ) &
+DEMO_SERVER=$!
+trap 'kill $SERVER $EMPTY_SERVER $DEMO_SERVER 2>/dev/null || true; rm -rf "$SETTINGS" "$EMPTY" "$DEMO_DIR"' EXIT
+for _ in $(seq 1 50); do
+    curl -fsS "http://127.0.0.1:${DEMO_PORT}/healthz" >/dev/null 2>&1 && break
+    sleep 0.1
+done
+curl -fsS "http://127.0.0.1:${DEMO_PORT}/healthz" | grep -q '"demo":true'
+curl -fsS "http://127.0.0.1:${DEMO_PORT}/api/config" | grep -q '"recording":null'
+job=$(curl -fsS -X POST "http://127.0.0.1:${DEMO_PORT}/api/jobs" -H 'content-type: application/json' \
+    -d '{"printer":"voron","filename":"boxes_and_plug_ASA-CF.gcode"}' | grep -o '"id":"job-[^"]*"' | head -n 1 | sed 's/"id":"\(.*\)"/\1/')
+state=running
+for _ in $(seq 1 100); do
+    state=$(curl -fsS "http://127.0.0.1:${DEMO_PORT}/api/jobs/${job}" | sed 's/.*"status":"\([^"]*\)".*/\1/')
+    [ "$state" = "running" ] || break
+    sleep 0.1
+done
+[ "$state" = "done" ] || { echo "  FAIL: the demo run ended as: $state"; cat /tmp/printlab-demo.log; exit 1; }
+curl -fsS "http://127.0.0.1:${DEMO_PORT}/api/jobs/${job}" >/tmp/printlab-demo.out
+# The analyzer agrees with the totals the file states, the file's own numbers
+# rule retraction out, and "now" was read from the file.
+# A check was made, and it raised no disagreement: the finding is there
+# exactly when the counts differ. Neither depends on the order of keys.
+grep -q '"check":{' /tmp/printlab-demo.out \
+    || { echo "  FAIL: the demo report has no check against the file's own totals"; exit 1; }
+if grep -q '"instrument_disagrees"' /tmp/printlab-demo.out; then
+    echo "  FAIL: the analyzer does not match the demo file's own totals"; exit 1
+fi
+grep -q '"lever":"retraction_length"' /tmp/printlab-demo.out \
+    || { echo "  FAIL: the demo report rules nothing out"; exit 1; }
+grep -q '"current_from":"file"' /tmp/printlab-demo.out \
+    || { echo "  FAIL: no change took its current value from the file"; exit 1; }
+curl -fsS "http://127.0.0.1:${DEMO_PORT}/api/reports" | grep -q '"first_change"'
+[ -z "$(ls -A "$DEMO_DIR")" ] || { echo "  FAIL: the demo wrote: $(ls -A "$DEMO_DIR")"; exit 1; }
+kill $DEMO_SERVER 2>/dev/null || true
+rm -rf "$DEMO_DIR" /tmp/printlab-demo.out
 
 echo "serve: bad input is refused before a model call"
 code=$(curl -s -o /dev/null -w '%{http_code}' -X POST "http://127.0.0.1:${PORT}/api/diagnose" \

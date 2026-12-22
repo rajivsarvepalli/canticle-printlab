@@ -127,6 +127,14 @@ impl Printer {
     }
 }
 
+/// Whether two addresses are the same one, give or take case and a trailing
+/// slash. A saved key is sent to the address it was saved for and no other.
+#[must_use]
+pub fn same_address(a: &str, b: &str) -> bool {
+    let tidy = |s: &str| s.trim().trim_end_matches('/').to_ascii_lowercase();
+    !tidy(a).is_empty() && tidy(a) == tidy(b)
+}
+
 /// The model endpoint. Speaks the OpenAI **Responses API** (`POST
 /// {base_url}/responses`) because that is what current llama.cpp, Ollama,
 /// LM Studio and vLLM all expose or can expose, and because it is the shape
@@ -544,6 +552,17 @@ impl Config {
                     )));
                 }
             }
+            // A curve point is a temperature and what the hotend melts there.
+            // A zero or a negative one would make every move a fault.
+            for [temp, flow] in &p.flow_ceiling_curve {
+                let real = |v: &f64| v.is_finite() && *v > 0.0;
+                if !real(temp) || !real(flow) {
+                    return Err(Error::Invalid(format!(
+                        "printer {}: flow_ceiling_curve point [{temp}, {flow}] is not a temperature and a flow rate",
+                        p.name
+                    )));
+                }
+            }
         }
         // An endpoint is optional at boot (the console sets it), but a half-set
         // one is a mistake worth naming: URL with no model means nobody chose
@@ -641,10 +660,20 @@ impl Config {
     /// The melt ceiling to grade `printer`'s G-code against, plus whether it came
     /// from a measurement or from the fallback. The distinction is reported to
     /// the model on purpose: an assumed ceiling makes the flow verdict weaker.
+    ///
+    /// A printer with a measured curve and no flat number beside it is measured
+    /// too. Its one number, for a file that states no temperature, is the
+    /// least the curve gives: the cautious reading.
     #[must_use]
     pub fn ceiling_for(&self, printer: &Printer) -> (f64, bool) {
+        let least = printer
+            .flow_ceiling_curve
+            .iter()
+            .map(|[_, flow]| *flow)
+            .fold(f64::INFINITY, f64::min);
         match printer.max_volumetric_speed_mm3_s {
             Some(c) => (c, true),
+            None if least.is_finite() => (least, true),
             None => (self.flow_ceiling_mm3_s, false),
         }
     }
@@ -1045,6 +1074,23 @@ mod tests {
         assert_eq!(c.ceiling_for(&c.printers[0].clone()), (14.0, false));
         c.printers[0].max_volumetric_speed_mm3_s = Some(21.5);
         assert_eq!(c.ceiling_for(&c.printers[0]), (21.5, true));
+        // A curve alone is a measurement, not an assumption.
+        c.printers[0].max_volumetric_speed_mm3_s = None;
+        c.printers[0].flow_ceiling_curve = vec![[240.0, 21.0], [200.0, 12.0], [260.0, 24.0]];
+        assert_eq!(c.ceiling_for(&c.printers[0]), (12.0, true));
+        // Beside a flat number, the flat number is the one given.
+        c.printers[0].max_volumetric_speed_mm3_s = Some(21.5);
+        assert_eq!(c.ceiling_for(&c.printers[0]), (21.5, true));
+    }
+
+    #[test]
+    fn a_curve_point_must_be_a_temperature_and_a_flow() {
+        let mut c = cfg();
+        c.printers[0].flow_ceiling_curve = vec![[200.0, 12.0], [240.0, 0.0]];
+        let err = c.validate().unwrap_err().to_string();
+        assert!(err.contains("flow_ceiling_curve"), "{err}");
+        c.printers[0].flow_ceiling_curve = vec![[200.0, 12.0], [240.0, 21.0]];
+        c.validate().unwrap();
     }
 
     #[test]

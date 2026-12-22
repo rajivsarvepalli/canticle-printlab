@@ -74,6 +74,14 @@ Why some of these fields exist:
 `worst_gcode_byte` / `gcode_byte_start` are the bridge back to Layer C: quote the
 model the exact 40 lines instead of the file.
 
+That is the target shape. What `printlab features FILE` emits today is
+`pl_gcode::features::Features`: layers, filament, the flow verdict with its byte
+offset, per-feature speed and flow, trips (and trips between parts), how each
+was retracted, gap-fill pieces, solid lines with nothing under them, bridge
+spans, wall crossings and runtime overrides are in it. Bounds, thin walls and a
+source hash are not yet. On stderr it also says whether its layer count and
+filament length match the totals the slicer wrote into the file.
+
 ## `calibration.json` — per camera mount, not per session
 
 ```json

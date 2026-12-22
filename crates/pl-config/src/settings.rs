@@ -137,6 +137,18 @@ impl Overlay {
         }
     }
 
+    /// Fill in, from the configuration in force, what a settings form leaves
+    /// out of the printers it sends. Call it before [`Overlay::apply`] on
+    /// anything that came from a page: a key that was not sent is kept, an
+    /// empty one is removed, a ceiling curve that was not sent is kept.
+    pub fn carry_over(&mut self, current: &Config) {
+        if let Some(printers) = &mut self.printers {
+            for p in printers {
+                keep_unsent(p, current.printer(&p.name));
+            }
+        }
+    }
+
     /// The dotted paths this document actually sets, for provenance.
     #[must_use]
     pub fn paths(&self) -> BTreeSet<String> {
@@ -144,6 +156,34 @@ impl Overlay {
         let v = serde_json::to_value(self).unwrap_or(Value::Null);
         collect(&v, "", &mut out);
         out
+    }
+}
+
+/// Carry over what a settings form cannot show.
+///
+/// The printer list is saved as a whole, but the page that edits it is never
+/// sent a Moonraker key and has no field for a ceiling curve. Left to plain
+/// replacement, pressing Save deleted both from every printer on the list. So:
+/// a key that was not sent is kept, an empty one is removed, and a curve that
+/// was not sent is kept. A printer is matched by name. Its key is kept only
+/// while its address stays the same: a key goes to the address it was saved
+/// for, so a printer renamed or moved to another address needs its key typed
+/// again. The curve belongs to the hotend, and follows the name.
+fn keep_unsent(new: &mut Printer, old: Option<&Printer>) {
+    match (new.api_key.as_deref(), new.api_key_env.is_some()) {
+        (Some(""), _) => new.api_key = None,
+        (None, false) => {
+            if let Some(old) = old.filter(|o| crate::same_address(&o.url, &new.url)) {
+                new.api_key.clone_from(&old.api_key);
+                new.api_key_env.clone_from(&old.api_key_env);
+            }
+        }
+        _ => {}
+    }
+    if new.flow_ceiling_curve.is_empty() {
+        if let Some(old) = old {
+            new.flow_ceiling_curve.clone_from(&old.flow_ceiling_curve);
+        }
     }
 }
 
@@ -449,7 +489,8 @@ impl Registry {
     /// Temp file plus rename: a crash mid-write must not leave a truncated
     /// settings file that fails to parse on the next boot. A rejected save
     /// leaves the running configuration exactly as it was.
-    pub fn save(&mut self, patch: Overlay) -> Result<(), Error> {
+    pub fn save(&mut self, mut patch: Overlay) -> Result<(), Error> {
+        patch.carry_over(&self.config);
         let mut merged = self.overlay.clone();
         if patch.printers.is_some() {
             merged.printers = patch.printers;
@@ -890,6 +931,94 @@ mod tests {
             false,
             "the UI must show 'no key', not 'unchanged'"
         );
+    }
+
+    #[test]
+    fn saving_the_printer_list_keeps_what_the_form_cannot_show() {
+        let path = scratch("keep");
+        let mut reg = env_registry(&path);
+        let with_secrets = Printer {
+            api_key: Some("moon-secret".into()),
+            flow_ceiling_curve: vec![[220.0, 12.0], [260.0, 21.0]],
+            filament_diameter_mm: 2.85,
+            ..reg.config.printers[0].clone()
+        };
+        reg.save(Overlay {
+            printers: Some(vec![with_secrets.clone()]),
+            ..Default::default()
+        })
+        .unwrap();
+
+        // What the page sends back: the fields it has, and no key or curve.
+        let from_form = Printer {
+            label: Some("Renamed on the page".into()),
+            api_key: None,
+            flow_ceiling_curve: vec![],
+            ..with_secrets.clone()
+        };
+        reg.save(Overlay {
+            printers: Some(vec![from_form.clone()]),
+            ..Default::default()
+        })
+        .unwrap();
+        let kept = &reg.config.printers[0];
+        assert_eq!(kept.label.as_deref(), Some("Renamed on the page"));
+        assert_eq!(
+            kept.api_key.as_deref(),
+            Some("moon-secret"),
+            "not sent, kept"
+        );
+        assert_eq!(kept.flow_ceiling_curve.len(), 2, "not sent, kept");
+        assert_eq!(kept.filament_diameter_mm, 2.85);
+
+        // An empty key is the way to remove one, and a typed one replaces it.
+        reg.save(Overlay {
+            printers: Some(vec![Printer {
+                api_key: Some(String::new()),
+                ..from_form.clone()
+            }]),
+            ..Default::default()
+        })
+        .unwrap();
+        assert_eq!(reg.config.printers[0].api_key, None, "empty removes");
+        reg.save(Overlay {
+            printers: Some(vec![Printer {
+                api_key: Some("typed".into()),
+                ..from_form.clone()
+            }]),
+            ..Default::default()
+        })
+        .unwrap();
+        assert_eq!(reg.config.printers[0].api_key.as_deref(), Some("typed"));
+
+        // The same printer at another address: the key stays behind, the
+        // curve comes along.
+        reg.save(Overlay {
+            printers: Some(vec![Printer {
+                url: "http://10.0.0.99:7125".into(),
+                api_key: None,
+                ..from_form.clone()
+            }]),
+            ..Default::default()
+        })
+        .unwrap();
+        assert_eq!(
+            reg.config.printers[0].api_key, None,
+            "a key is not sent to an address it was not saved for"
+        );
+        assert_eq!(reg.config.printers[0].flow_ceiling_curve.len(), 2);
+
+        // A printer under a new name is a new printer: nothing to carry over.
+        reg.save(Overlay {
+            printers: Some(vec![Printer {
+                name: "other".into(),
+                api_key: None,
+                ..from_form
+            }]),
+            ..Default::default()
+        })
+        .unwrap();
+        assert_eq!(reg.config.printers[0].api_key, None);
     }
 
     #[test]

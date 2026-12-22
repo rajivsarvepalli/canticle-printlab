@@ -17,12 +17,22 @@ use pl_web::{App, Backend, DiagnoseRequest, Live};
 use serde_json::{json, Value};
 use std::sync::Mutex;
 
+/// Holds back a diagnosis asked for with the notes "wait" until it is opened.
+struct Gate(tokio::sync::Semaphore);
+
+impl Default for Gate {
+    fn default() -> Self {
+        Self(tokio::sync::Semaphore::new(0))
+    }
+}
+
 /// A backend that answers from constants and records what it was asked.
 #[derive(Default)]
 struct Fake {
     calls: std::sync::Arc<Mutex<Vec<String>>>,
     last_ask: std::sync::Arc<Mutex<Option<Ask>>>,
     cfg: Option<Config>,
+    gate: std::sync::Arc<Gate>,
 }
 
 impl Fake {
@@ -63,6 +73,7 @@ impl Clone for Fake {
             calls: std::sync::Arc::clone(&self.calls),
             last_ask: std::sync::Arc::clone(&self.last_ask),
             cfg: self.cfg.clone(),
+            gate: std::sync::Arc::clone(&self.gate),
         }
     }
 }
@@ -78,6 +89,7 @@ fn diagnosis() -> Diagnosis {
                 evidence: Some("flow digest".into()),
                 metric: "line_width_mm".into(),
                 prediction: Some(0.33),
+                ..Default::default()
             },
             Cause {
                 // A second cause that disagrees about the same metric. One cause can
@@ -89,6 +101,7 @@ fn diagnosis() -> Diagnosis {
                 evidence: Some("glossy top skin".into()),
                 metric: "line_width_mm".into(),
                 prediction: Some(0.47),
+                ..Default::default()
             },
         ],
         changes: vec![RawChange {
@@ -102,6 +115,7 @@ fn diagnosis() -> Diagnosis {
         }],
         cannot_tell_apart: vec!["under_extrusion vs over_extrusion".into()],
         measurements_needed: vec!["line width, mm".into()],
+        ..Default::default()
     };
     aggregate(std::slice::from_ref(&s), 1)
 }
@@ -159,8 +173,24 @@ fn file(filename: &str, size: u64, slicer: &str) -> GcodeFile {
 }
 
 impl Backend for Fake {
-    async fn diagnose(&self, ask: &Ask) -> Result<Report, pl_diagnose::Error> {
+    async fn diagnose(
+        &self,
+        ask: &Ask,
+        on: pl_diagnose::OnStage<'_>,
+    ) -> Result<Report, pl_diagnose::Error> {
         self.asked("diagnose");
+        on(pl_diagnose::Stage::Asking { sample: 1, of: 1 });
+        if ask.notes.as_deref() == Some("wait") {
+            // A model that is taking its time.
+            let _ = self.gate.0.acquire().await;
+        }
+        if ask.notes.as_deref() == Some("fail") {
+            return Err(pl_diagnose::Error::Model {
+                ok: 0,
+                n: 1,
+                first: "connection refused".into(),
+            });
+        }
         *self
             .last_ask
             .lock()
@@ -415,15 +445,551 @@ async fn the_page_is_served_from_the_binary() {
         "notes are evidence; the field must exist"
     );
 
-    for (path, needle) in [("/style.css", "--accent"), ("/app.js", "api/diagnose")] {
+    assert!(
+        text.contains("width=device-width"),
+        "without a viewport a phone draws the page at desk width"
+    );
+
+    for (path, kind, needle) in [
+        ("/style.css", "text/css", "--accent"),
+        ("/app.js", "text/javascript", "api/diagnose"),
+        ("/app.js", "text/javascript", "api/jobs"),
+        ("/icon.svg", "image/svg+xml", "<svg"),
+        (
+            "/manifest.webmanifest",
+            "application/manifest+json",
+            "\"name\"",
+        ),
+    ] {
         let (s, ct, body) = call(app(), get(path)).await;
         assert_eq!(s, StatusCode::OK, "{path}");
-        assert!(!ct.contains("text/html"), "{path} served as {ct}");
+        assert!(ct.starts_with(kind), "{path} served as {ct}");
+        // A body that is JSON comes back parsed; the rest as its text.
+        let text = body
+            .as_str()
+            .map_or_else(|| body.to_string(), str::to_string);
+        assert!(text.contains(needle), "{path} missing {needle}");
+    }
+}
+
+/// The page's three files, as the binary carries them.
+fn page_files() -> (String, String, String) {
+    let dir = concat!(env!("CARGO_MANIFEST_DIR"), "/static");
+    let read = |name: &str| std::fs::read_to_string(format!("{dir}/{name}")).expect(name);
+    (read("index.html"), read("app.js"), read("style.css"))
+}
+
+#[test]
+fn the_script_only_reaches_for_elements_the_page_has() {
+    let (html, js, _) = page_files();
+    let mut wanted = 0;
+    for piece in js.split("$(\"").skip(1) {
+        let Some(end) = piece.find("\")") else {
+            continue;
+        };
+        let id = &piece[..end];
+        if id.is_empty() || !id.chars().all(|c| c.is_ascii_lowercase() || c == '-') {
+            continue;
+        }
+        wanted += 1;
         assert!(
-            body.as_str().unwrap().contains(needle),
-            "{path} missing {needle}"
+            html.contains(&format!("id=\"{id}\"")),
+            "app.js reaches for #{id} and index.html has no such element"
         );
     }
+    assert!(
+        wanted > 60,
+        "only {wanted} lookups found: the scan is broken"
+    );
+}
+
+#[test]
+fn the_page_keeps_to_what_its_content_security_policy_allows() {
+    // The policy allows the page's own script and stylesheet and nothing
+    // inline. Anything below would be blocked by the browser, silently, and
+    // the page would be half-drawn; or it would be the way a model's words
+    // became markup.
+    let (html, js, _) = page_files();
+    for banned in [" style=\"", "<style", "onclick=", "onload=", "javascript:"] {
+        assert!(!html.contains(banned), "index.html contains {banned:?}");
+    }
+    assert_eq!(
+        html.matches("<script").count(),
+        1,
+        "one script, loaded from /app.js"
+    );
+    assert!(html.contains("<script src=\"/app.js\"></script>"));
+    for banned in [
+        "innerHTML",
+        "outerHTML",
+        "insertAdjacentHTML",
+        "document.write",
+        "setAttribute(\"style\"",
+        "eval(",
+        "new Function",
+    ] {
+        assert!(!js.contains(banned), "app.js uses {banned}");
+    }
+    // Nothing is fetched from anywhere else: the page has to work on a network
+    // with no way out, which is where a printer usually lives.
+    let (_, _, css) = page_files();
+    for outside in ["@import", "url(http", "url(\"http", "url('http", "url(//"] {
+        assert!(!css.contains(outside), "style.css loads with {outside}");
+    }
+    for outside in ["src=\"http", "href=\"http", "src=\"//", "href=\"//"] {
+        assert!(!html.contains(outside), "index.html loads with {outside}");
+    }
+}
+
+#[test]
+fn the_page_and_the_service_agree_on_the_words_they_share() {
+    // The page leaves out the warning about answers that disagreed, because it
+    // says so beside the row of votes. It knows that warning by how it begins.
+    let (_, js, _) = page_files();
+    assert!(
+        js.contains(&format!(
+            "const DISAGREED = \"{}\";",
+            pl_diagnose::DISAGREED
+        )),
+        "app.js and pl-diagnose no longer begin that warning the same way"
+    );
+    // The four stages a job reports are the four the run view draws.
+    for stage in ["reading", "measuring", "asking", "checking"] {
+        assert!(js.contains(&format!("id: \"{stage}\"")), "no stage {stage}");
+    }
+}
+
+#[test]
+fn the_page_is_built_for_a_phone() {
+    let (html, _, css) = page_files();
+    // One finger has to be able to hit every control, and iOS zooms into any
+    // field whose text is under 16 px and does not zoom back out.
+    assert!(css.contains("min-height: 48px"), "controls are 48 px tall");
+    assert!(css.contains("env(safe-area-inset-bottom)"), "the home bar");
+    assert!(css.contains("prefers-color-scheme: dark"));
+    assert!(css.contains("prefers-reduced-motion: reduce"));
+    assert!(
+        css.contains("[hidden] {\n  display: none !important;"),
+        "a rule that sets display beats the hidden attribute, and a hidden view shows"
+    );
+    assert!(
+        !css.contains(":has("),
+        "phones a few years old lack the parent selector; a chosen row would not show"
+    );
+    assert!(
+        html.contains("capture=\"environment\""),
+        "the camera button"
+    );
+    assert!(html.contains("rel=\"manifest\""), "add to home screen");
+    for view in ["compose", "run", "report", "reports", "method", "settings"] {
+        assert!(
+            html.contains(&format!("id=\"view-{view}\"")),
+            "no view {view}"
+        );
+    }
+}
+
+/// The headers of one response.
+async fn headers_of<B: Backend>(app: App<B>, path: &str) -> axum::http::HeaderMap {
+    tower::ServiceExt::oneshot(pl_web::router(app), get(path))
+        .await
+        .expect("the router answers")
+        .headers()
+        .clone()
+}
+
+#[tokio::test]
+async fn every_response_says_what_a_browser_may_do_with_it() {
+    for path in ["/", "/app.js", "/api/config", "/healthz", "/no/such/route"] {
+        let headers = headers_of(app(), path).await;
+        let csp = headers["content-security-policy"].to_str().unwrap();
+        assert!(csp.contains("default-src 'self'"), "{path}: {csp}");
+        assert!(csp.contains("script-src 'self'"), "{path}: {csp}");
+        assert!(!csp.contains("unsafe-inline"), "{path}: {csp}");
+        assert!(!csp.contains("unsafe-eval"), "{path}: {csp}");
+        assert_eq!(headers["x-content-type-options"], "nosniff", "{path}");
+        assert_eq!(headers["referrer-policy"], "no-referrer", "{path}");
+    }
+    // An answer is about now. The page may be kept, but asked about each time.
+    assert_eq!(
+        headers_of(app(), "/api/config").await["cache-control"],
+        "no-store"
+    );
+    assert_eq!(
+        headers_of(app(), "/healthz").await["cache-control"],
+        "no-store"
+    );
+    assert_eq!(headers_of(app(), "/").await["cache-control"], "no-cache");
+    assert_eq!(
+        headers_of(app(), "/app.js").await["cache-control"],
+        "no-cache"
+    );
+}
+
+/// Ask about a job until it has ended. The work is on a task of its own, so
+/// the test has to give it time.
+async fn ended<B: Backend>(app: &App<B>, id: &str) -> Value {
+    for _ in 0..600 {
+        let (status, _, job) = call(app.clone(), get(&format!("/api/jobs/{id}"))).await;
+        assert_eq!(status, StatusCode::OK, "{job}");
+        if job["status"] != "running" {
+            return job;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    }
+    panic!("job {id} never ended");
+}
+
+#[tokio::test]
+async fn a_job_outlives_the_request_that_started_it() {
+    let app = app();
+    let (status, _, started) = call(
+        app.clone(),
+        post(
+            "/api/jobs",
+            json!({"printer": "voron", "filename": "benchy.gcode", "notes": "left wall only"}),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{started}");
+    let id = started["id"].as_str().expect("a job id").to_string();
+    assert!(id.starts_with("job-"), "{id}");
+    assert_eq!(started["file"], "benchy.gcode");
+    assert_eq!(started["samples"], 3);
+
+    let job = ended(&app, &id).await;
+    assert_eq!(job["status"], "done", "{job}");
+    assert_eq!(
+        job["stage"]["stage"], "asking",
+        "the last stage it reported"
+    );
+    assert_eq!(job["report"]["id"], "diag-test");
+    assert_eq!(job["report"]["printer"], "voron");
+    assert!(job["elapsed_s"].is_number());
+
+    // The report is now findable without the job: in the list, and by its id.
+    let (_, _, list) = call(app.clone(), get("/api/reports")).await;
+    let rows = list["reports"].as_array().unwrap();
+    assert_eq!(rows.len(), 1, "{list}");
+    assert_eq!(rows[0]["id"], "diag-test");
+    assert_eq!(rows[0]["headline"], "Outer walls are starved.");
+    assert_eq!(rows[0]["first_change"]["label"], "Flow ratio");
+    assert_eq!(rows[0]["changes"], 1);
+    assert_eq!(list["recording"], "data/test-diagnoses.jsonl");
+
+    let (status, _, report) = call(app.clone(), get("/api/reports/diag-test")).await;
+    assert_eq!(status, StatusCode::OK, "{report}");
+    assert_eq!(report["file"], "benchy.gcode");
+    assert!(report["text"]
+        .as_str()
+        .unwrap()
+        .contains("Change in OrcaSlicer"));
+
+    let (status, _, missing) = call(app.clone(), get("/api/reports/diag-nope")).await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "{missing}");
+    let (status, _, missing) = call(app, get("/api/jobs/job-0-0")).await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "{missing}");
+    assert!(
+        missing["error"].as_str().unwrap().contains("restarted"),
+        "the page shows this text: {missing}"
+    );
+}
+
+#[tokio::test]
+async fn only_so_many_diagnoses_run_at_once_whichever_route_started_them() {
+    let fake = Fake::default().with_cfg(config());
+    let gate = std::sync::Arc::clone(&fake.gate);
+    let app = App::new(fake);
+    let slow = json!({"printer": "voron", "filename": "benchy.gcode", "notes": "wait"});
+    let quick = json!({"printer": "voron", "filename": "benchy.gcode"});
+
+    let mut ids = Vec::new();
+    for _ in 0..pl_web::MAX_DIAGNOSES {
+        let (status, _, job) = call(app.clone(), post("/api/jobs", slow.clone())).await;
+        assert_eq!(status, StatusCode::ACCEPTED, "{job}");
+        ids.push(job["id"].as_str().expect("a job id").to_string());
+    }
+    // One more is refused, by the job route and by the one-request route alike,
+    // in words the page can show.
+    for path in ["/api/jobs", "/api/diagnose"] {
+        let (status, _, body) = call(app.clone(), post(path, quick.clone())).await;
+        assert_eq!(status, StatusCode::TOO_MANY_REQUESTS, "{path}: {body}");
+        assert!(
+            body["error"]
+                .as_str()
+                .unwrap()
+                .contains("diagnoses are running already"),
+            "{body}"
+        );
+    }
+    // A request that could not run anyway is told why, not that it is busy.
+    let not_a_photo = json!({
+        "printer": "voron",
+        "filename": "benchy.gcode",
+        "images": [{"name": "invoice.pdf", "data": b64(b"%PDF-1.4")}]
+    });
+    let (status, _, body) = call(app.clone(), post("/api/jobs", not_a_photo)).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+
+    // When they end there is room again, on both routes.
+    gate.0.add_permits(100);
+    for id in &ids {
+        assert_eq!(ended(&app, id).await["status"], "done");
+    }
+    let (status, _, body) = call(app.clone(), post("/api/diagnose", quick.clone())).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    // A run that fails gives its place back too.
+    for _ in 0..=pl_web::MAX_DIAGNOSES {
+        let failing = json!({"printer": "voron", "filename": "benchy.gcode", "notes": "fail"});
+        let (status, _, job) = call(app.clone(), post("/api/jobs", failing)).await;
+        assert_eq!(status, StatusCode::ACCEPTED, "{job}");
+        let job = ended(&app, job["id"].as_str().unwrap()).await;
+        assert_eq!(job["status"], "failed");
+    }
+    let (status, _, body) = call(app, post("/api/jobs", quick)).await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+}
+
+#[tokio::test]
+async fn a_job_that_fails_keeps_the_status_and_the_reason() {
+    let app = app();
+    let (status, _, started) = call(
+        app.clone(),
+        post(
+            "/api/jobs",
+            json!({"printer": "voron", "filename": "benchy.gcode", "notes": "fail"}),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{started}");
+    let job = ended(&app, started["id"].as_str().unwrap()).await;
+    assert_eq!(job["status"], "failed", "{job}");
+    assert_eq!(
+        job["http_status"], 502,
+        "what the one-request route answers"
+    );
+    assert!(
+        job["error"]
+            .as_str()
+            .unwrap()
+            .contains("connection refused"),
+        "{job}"
+    );
+    assert!(job.get("report").is_none());
+
+    let (_, _, list) = call(app, get("/api/reports")).await;
+    assert!(
+        list["reports"].as_array().unwrap().is_empty(),
+        "a failure is not a report"
+    );
+}
+
+#[tokio::test]
+async fn a_job_is_refused_for_the_reasons_a_diagnosis_is_and_before_it_starts() {
+    let fake = Fake::default().with_cfg(config());
+    let (status, _, err) = call(
+        App::new(fake.clone()),
+        post(
+            "/api/jobs",
+            json!({
+                "printer": "voron",
+                "filename": "benchy.gcode",
+                "images": [{"name": "invoice.pdf", "data": b64(b"%PDF-1.4")}]
+            }),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{err}");
+    assert!(err["error"].as_str().unwrap().contains("invoice.pdf"));
+
+    let mut bare = config();
+    bare.llm.base_url = String::new();
+    bare.llm.model = String::new();
+    let (status, _, err) = call(
+        App::new(fake.clone().with_cfg(bare)),
+        post(
+            "/api/jobs",
+            json!({"printer": "voron", "filename": "benchy.gcode"}),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::PRECONDITION_FAILED, "{err}");
+    assert!(err["error"].as_str().unwrap().contains("settings"));
+    assert!(
+        !fake.calls().contains(&"diagnose".to_string()),
+        "nothing was spent on either: {:?}",
+        fake.calls()
+    );
+}
+
+#[tokio::test]
+async fn a_report_from_the_one_request_route_is_listed_too() {
+    let app = app();
+    let (status, _, _) = call(
+        app.clone(),
+        post(
+            "/api/diagnose",
+            json!({"printer": "voron", "filename": "benchy.gcode"}),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let (_, _, list) = call(app, get("/api/reports?limit=5")).await;
+    assert_eq!(list["reports"][0]["id"], "diag-test", "{list}");
+}
+
+#[tokio::test]
+async fn the_method_is_served_to_the_page_that_explains_it() {
+    let (status, _, body) = call(app(), get("/api/method")).await;
+    assert_eq!(status, StatusCode::OK);
+    let rules = body["principles"].as_array().unwrap();
+    assert_eq!(rules.len(), 12);
+    for rule in rules {
+        for field in ["id", "title", "rule", "example"] {
+            assert!(
+                rule[field].as_str().is_some_and(|t| !t.is_empty()),
+                "{field} missing in {rule}"
+            );
+        }
+        assert!(
+            rule.get("brief").is_none(),
+            "the model's short form is not for the page: {rule}"
+        );
+    }
+    assert_eq!(rules[0]["id"], "numbers_first");
+    assert_eq!(body["document"], "docs/DEBUGGING.md");
+}
+
+#[tokio::test]
+async fn a_directory_of_page_files_replaces_the_ones_in_the_binary() {
+    let dir = scratch_dir("static");
+    std::fs::write(dir.join("index.html"), "<p>being worked on</p>").unwrap();
+    let app = app().with_static_dir(&dir);
+
+    let (status, ct, body) = call(app.clone(), get("/")).await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(ct.starts_with("text/html"), "{ct}");
+    assert_eq!(body, "<p>being worked on</p>");
+
+    // A file the directory does not have comes from the binary, and nothing
+    // but the page's own files is ever read from it.
+    let (status, _, css) = call(app.clone(), get("/style.css")).await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(css.as_str().unwrap().contains("--accent"));
+    std::fs::write(dir.join("secret.txt"), "not served").unwrap();
+    let (status, _, _) = call(app, get("/secret.txt")).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn the_demo_is_the_whole_flow_with_nothing_plugged_in() {
+    use pl_web::demo::{Demo, SAMPLE_NAME};
+    let app = App::new(Demo::new(std::time::Duration::ZERO));
+
+    let (_, _, cfg) = call(app.clone(), get("/api/config")).await;
+    assert_eq!(cfg["demo"], true);
+    assert_eq!(cfg["ready"], true);
+    assert_eq!(cfg["recording"], Value::Null, "the demo writes nothing");
+    let (_, _, health) = call(app.clone(), get("/healthz")).await;
+    assert_eq!(health["demo"], true);
+
+    let (_, _, printers) = call(app.clone(), get("/api/printers")).await;
+    assert_eq!(printers[0]["ok"], true);
+    assert_eq!(
+        printers[1]["ok"], false,
+        "one printer is off, to show that state"
+    );
+    let (status, _, off) = call(app.clone(), get("/api/printers/mini/history")).await;
+    assert_eq!(status, StatusCode::BAD_GATEWAY, "{off}");
+
+    let (_, _, history) = call(app.clone(), get("/api/printers/voron/history")).await;
+    let newest = &history["jobs"][0];
+    assert_eq!(newest["filename"], SAMPLE_NAME);
+    assert_eq!(history["has_more"], true);
+
+    let (status, _, started) = call(
+        app.clone(),
+        post(
+            "/api/jobs",
+            json!({"printer": "voron", "filename": SAMPLE_NAME, "source": newest}),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{started}");
+    let job = ended(&app, started["id"].as_str().unwrap()).await;
+    assert_eq!(job["status"], "done", "{job}");
+    let report = &job["report"];
+
+    // What the page draws, from the same code a real run goes through.
+    let d = &report["diagnosis"];
+    assert_eq!(d["agreement"]["usable"], 3);
+    assert_eq!(d["agreement"]["votes"], 2, "the demo's answers disagree");
+    let changes = d["changes"].as_array().unwrap();
+    assert!(changes.len() >= 4, "{changes:?}");
+    assert_eq!(changes[0]["key"], "filament_max_volumetric_speed");
+    assert_eq!(changes[0]["current"], "65", "read from the file");
+    assert_eq!(changes[0]["current_from"], "file");
+    let retraction = changes
+        .iter()
+        .find(|c| c["key"] == "retraction_length")
+        .expect("the change the file argues against is kept, and marked");
+    assert!(retraction["caution"]
+        .as_str()
+        .unwrap()
+        .contains("retracted"));
+    assert!(retraction["runtime_script"].is_null());
+    assert!(d["ruled_out"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|r| r["lever"] == "retraction_length" && r["measured"] == true));
+    assert!(d["checks"].as_array().unwrap().len() >= 2);
+    assert!(d["rejected"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|r| r["setting"] == "anti_ooze_mode"));
+
+    let ev = &report["evidence"];
+    assert!(ev["findings"].as_array().unwrap().len() >= 6);
+    assert_eq!(ev["file"]["layers"], 40);
+    assert_eq!(ev["file"]["flow"]["at_feature"], "gap_fill");
+    // The analyzer's counts match the totals the file itself states, and the
+    // report says that it checked.
+    let check = &ev["file"]["check"];
+    assert_eq!(check["agrees"], true, "{check}");
+    assert_eq!(check["layers"]["slicer"], 40.0, "{check}");
+    assert!(
+        check["filament_mm"]["slicer"].as_f64().unwrap() > 2000.0,
+        "{check}"
+    );
+    assert!(
+        check["said"]
+            .as_str()
+            .unwrap()
+            .starts_with("counted the same"),
+        "{check}"
+    );
+    assert!(
+        report["warnings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|w| !w.as_str().unwrap().starts_with(pl_diagnose::MISREAD)),
+        "nothing was misread: {}",
+        report["warnings"]
+    );
+    assert_eq!(ev["source"]["status"], "cancelled");
+    assert!(
+        ev["source"]["print_duration_s"].as_f64().unwrap() > 0.0,
+        "the chosen print's duration reaches the evidence"
+    );
+    assert_eq!(ev["sliced_with"]["filament_type"], "ASA");
+    assert!(!report["recommended_tests"].as_array().unwrap().is_empty());
+
+    let (_, _, list) = call(app, get("/api/reports")).await;
+    assert_eq!(list["reports"].as_array().unwrap().len(), 1);
 }
 
 #[tokio::test]

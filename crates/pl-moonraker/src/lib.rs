@@ -74,10 +74,35 @@ impl Tunable {
             Self::SquareCornerVelocity => {
                 format!("SET_VELOCITY_LIMIT SQUARE_CORNER_VELOCITY={value:.1}")
             }
-            Self::Fan => format!("SET_FAN_SPEED FAN=printer SPEED={value:.2}"),
+            // `M106` drives the part-cooling `[fan]` on every Klipper config;
+            // `SET_FAN_SPEED` only reaches a `[fan_generic]`, which the part
+            // fan is not.
+            Self::Fan => format!("M106 S{:.0}", (value.clamp(0.0, 1.0) * 255.0).round()),
             Self::ExtruderTemp => format!("M104 S{value:.0}"),
             Self::BedTemp => format!("M140 S{value:.0}"),
             Self::SpeedFactor => format!("M220 S{:.0}", value * 100.0),
+        }
+    }
+
+    /// The command and argument a slicer would use to set this knob in a file.
+    ///
+    /// A value typed at the console lasts until the file sets the same knob
+    /// again. A file that sets acceleration on every feature overwrites a
+    /// typed `SET_VELOCITY_LIMIT ACCEL=` within a second, so before offering a
+    /// runtime test the caller has to look for this pair in the program.
+    #[must_use]
+    pub fn command(self) -> (&'static str, &'static str) {
+        match self {
+            Self::PressureAdvance => ("SET_PRESSURE_ADVANCE", "ADVANCE"),
+            Self::RetractionLength => ("SET_RETRACTION", "RETRACT_LENGTH"),
+            Self::RetractionSpeed => ("SET_RETRACTION", "RETRACT_SPEED"),
+            Self::Velocity => ("SET_VELOCITY_LIMIT", "VELOCITY"),
+            Self::Accel => ("SET_VELOCITY_LIMIT", "ACCEL"),
+            Self::SquareCornerVelocity => ("SET_VELOCITY_LIMIT", "SQUARE_CORNER_VELOCITY"),
+            Self::Fan => ("M106", "S"),
+            Self::ExtruderTemp => ("M104", "S"),
+            Self::BedTemp => ("M140", "S"),
+            Self::SpeedFactor => ("M220", "S"),
         }
     }
 
@@ -235,6 +260,13 @@ mod tests {
             "SET_VELOCITY_LIMIT ACCEL=15000"
         );
         assert_eq!(Tunable::SpeedFactor.script(1.05), "M220 S105");
+        assert_eq!(Tunable::Fan.script(0.5), "M106 S128", "half of 255");
+        assert_eq!(Tunable::Fan.script(7.0), "M106 S255", "a fraction, clamped");
+        assert_eq!(
+            Tunable::Accel.command(),
+            ("SET_VELOCITY_LIMIT", "ACCEL"),
+            "the pair to look for in a file that might overwrite it"
+        );
         assert!(!Tunable::SpeedFactor.sweepable_in_one_print());
         assert!(Tunable::RetractionLength.sweepable_in_one_print());
     }

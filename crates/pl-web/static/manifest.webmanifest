@@ -1,0 +1,13 @@
+{
+  "name": "printlab",
+  "short_name": "printlab",
+  "description": "Photos plus the G-code that failed, turned into the OrcaSlicer settings to change.",
+  "start_url": "/",
+  "scope": "/",
+  "display": "standalone",
+  "background_color": "#f3efe6",
+  "theme_color": "#f3efe6",
+  "icons": [
+    { "src": "/icon.svg", "sizes": "any", "type": "image/svg+xml", "purpose": "any" }
+  ]
+}

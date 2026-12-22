@@ -1067,19 +1067,20 @@ pub async fn search_history<M: Moonraker>(
     printer: &Printer,
     needle: &str,
     max: usize,
-) -> Result<Vec<PrintJob>, Error> {
+) -> Result<Found, Error> {
     let needle = needle.trim().to_lowercase();
+    let mut out = Found::default();
     if needle.is_empty() {
-        return Ok(Vec::new());
+        return Ok(out);
     }
-    let mut out = Vec::new();
     let mut offset = 0usize;
     while offset < max {
         let page = history(m, printer, 50, offset).await?;
         if page.jobs.is_empty() {
             break;
         }
-        out.extend(
+        out.searched += page.jobs.len();
+        out.jobs.extend(
             page.jobs
                 .iter()
                 .filter(|j| j.filename.to_lowercase().contains(&needle))
@@ -1091,6 +1092,16 @@ pub async fn search_history<M: Moonraker>(
         }
     }
     Ok(out)
+}
+
+/// What a history search found, and how far back it looked.
+#[derive(Debug, Clone, Default)]
+pub struct Found {
+    /// The jobs whose file name matched, newest first.
+    pub jobs: Vec<PrintJob>,
+    /// How many records were read to find them: the history's length when
+    /// that is less than the search's bound.
+    pub searched: usize,
 }
 
 /// A printer that is not in the config yet, for settings' "test before you save".
@@ -1748,6 +1759,11 @@ mod tests {
         let found = search_history(&fork, &printer(), "print-49", 200)
             .await
             .unwrap();
+        assert_eq!(
+            found.searched, 50,
+            "all of a history shorter than the bound"
+        );
+        let found = found.jobs;
         assert_eq!(
             found.len(),
             1,

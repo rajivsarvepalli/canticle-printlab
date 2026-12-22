@@ -25,11 +25,18 @@
 //! [`pl_loop`]: pl_loop
 //! [`pl_gcode`]: pl_gcode::features
 
+pub mod findings;
+#[cfg(test)]
+mod fixtures;
+pub mod method;
+pub mod record;
+
 use base64::Engine as _;
+pub use findings::Finding;
 use pl_config::{Config, Printer};
 use pl_gcode::{
-    features::{self, LayerStats},
-    Extruder, FlowCeiling,
+    features::{self, Features, LayerStats},
+    Extruder, FlowCeiling, SlicerInfo,
 };
 use pl_llm::Llm;
 use serde::{Deserialize, Serialize};
@@ -117,25 +124,30 @@ pub struct PrintSource {
     /// `completed`, `cancelled`, `error`, `in_progress`, `pending`.
     pub status: String,
     /// Unix seconds the print started.
-    #[serde(default)]
+    ///
+    /// The aliases on this and the fields below are the names the history route
+    /// returns. The page sends back the job it was given, and a field that does
+    /// not match reads as zero: the model was told "status error" with no
+    /// duration, for a print whose duration was on the screen.
+    #[serde(default, alias = "start_time", deserialize_with = "positive")]
     pub started_at: Option<f64>,
     /// Unix seconds it ended; `None` while running.
-    #[serde(default)]
+    #[serde(default, alias = "end_time", deserialize_with = "positive")]
     pub ended_at: Option<f64>,
     /// Print-only duration, seconds.
-    #[serde(default)]
+    #[serde(default, alias = "print_duration")]
     pub print_duration_s: f64,
     /// Including pauses and heat-up, seconds.
-    #[serde(default)]
+    #[serde(default, alias = "total_duration")]
     pub total_duration_s: f64,
     /// Filament advanced, mm.
-    #[serde(default)]
+    #[serde(default, alias = "filament_used")]
     pub filament_mm: f64,
     /// Layers the slicer expected.
     #[serde(default)]
     pub layer_count: f64,
     /// Layer height the job ran at, mm.
-    #[serde(default)]
+    #[serde(default, alias = "layer_height")]
     pub layer_height_mm: f64,
     /// Klipper's own failure text, when there was one.
     #[serde(default)]
@@ -219,6 +231,12 @@ pub fn human_duration(secs: f64) -> String {
     format!("{h:.0} h")
 }
 
+/// A timestamp of zero means "not yet", not 1970: Moonraker reports a running
+/// job's end time that way.
+fn positive<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<f64>, D::Error> {
+    Ok(Option::<f64>::deserialize(d)?.filter(|v| *v > 0.0))
+}
+
 /// What was asked for.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct Ask {
@@ -280,6 +298,98 @@ impl From<&Printer> for PrinterEvidence {
     }
 }
 
+/// One catalog setting as the file was sliced with it.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SettingNow {
+    /// Catalog key.
+    pub key: String,
+    /// What it is, in words.
+    pub label: String,
+    /// The value in force, as a person reads it.
+    pub value: String,
+    /// Its unit, empty for choices.
+    #[serde(default)]
+    pub unit: String,
+}
+
+/// Who sliced the file, and with what.
+///
+/// Read from the settings block the slicer appends to its output. This is the
+/// only honest source for the "now" half of a change: before it was read, the
+/// model was asked what each setting currently was and had nothing to go on.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct SlicedWith {
+    /// The slicer and its version.
+    #[serde(default)]
+    pub generator: Option<String>,
+    /// Printer profile name.
+    #[serde(default)]
+    pub printer_profile: Option<String>,
+    /// Filament profile name.
+    #[serde(default)]
+    pub filament_profile: Option<String>,
+    /// Process profile name.
+    #[serde(default)]
+    pub process_profile: Option<String>,
+    /// Material, e.g. `ASA`.
+    #[serde(default)]
+    pub filament_type: Option<String>,
+    /// Nozzle the file was sliced for, mm.
+    #[serde(default)]
+    pub nozzle_mm: Option<f64>,
+    /// The filament profile's own nozzle temperature range, °C.
+    #[serde(default)]
+    pub nozzle_range_c: Option<[f64; 2]>,
+    /// Every catalog setting the file states, with the value in force.
+    #[serde(default)]
+    pub settings: Vec<SettingNow>,
+}
+
+impl SlicedWith {
+    /// Read it out of a settings block. `None` when the file has none.
+    #[must_use]
+    pub fn read(slicer: &SlicerInfo) -> Option<Self> {
+        if slicer.is_empty() {
+            return None;
+        }
+        let get = |key: &str| slicer.get(key).map(str::to_string);
+        let settings = pl_orca::catalog()
+            .iter()
+            .filter_map(|s| {
+                s.current(&get).map(|now| SettingNow {
+                    key: s.key.to_string(),
+                    label: s.label.to_string(),
+                    value: now.text,
+                    unit: s.unit.to_string(),
+                })
+            })
+            .collect();
+        let range = match (
+            slicer.number("nozzle_temperature_range_low"),
+            slicer.number("nozzle_temperature_range_high"),
+        ) {
+            (Some(low), Some(high)) if high > 0.0 => Some([low, high]),
+            _ => None,
+        };
+        Some(Self {
+            generator: slicer.generator.clone(),
+            printer_profile: get("printer_settings_id"),
+            filament_profile: get("filament_settings_id"),
+            process_profile: get("print_settings_id"),
+            filament_type: get("filament_type"),
+            nozzle_mm: slicer.number("nozzle_diameter"),
+            nozzle_range_c: range,
+            settings,
+        })
+    }
+
+    /// The value in force for one catalog key.
+    #[must_use]
+    pub fn now(&self, key: &str) -> Option<&SettingNow> {
+        self.settings.iter().find(|s| s.key == key)
+    }
+}
+
 /// Everything the model is told, in the shape it is told it in.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Evidence {
@@ -299,23 +409,97 @@ pub struct Evidence {
     /// The job these photos came from, when one was selected.
     #[serde(default)]
     pub source: Option<PrintSource>,
+    /// What the file shows, heaviest first: each number held against its limit.
+    #[serde(default)]
+    pub findings: Vec<Finding>,
+    /// What the file was sliced with. `None` when it carries no settings block.
+    #[serde(default)]
+    pub sliced_with: Option<SlicedWith>,
+}
+
+/// A program, measured: the evidence for the prompt, and what the answer is
+/// later checked against.
+#[derive(Debug, Clone)]
+pub struct Study {
+    /// What the model is told.
+    pub evidence: Evidence,
+    /// The file's settings block.
+    pub slicer: SlicerInfo,
+    /// The file's measured features.
+    pub features: Features,
+}
+
+impl Study {
+    /// The facts an answer is validated against.
+    #[must_use]
+    pub fn facts(&self) -> Facts<'_> {
+        Facts {
+            slicer: Some(&self.slicer),
+            features: Some(&self.features),
+        }
+    }
+}
+
+/// What validation knows about the file, beyond the model's answer.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct Facts<'a> {
+    /// The file's settings block.
+    pub slicer: Option<&'a SlicerInfo>,
+    /// The file's measured features.
+    pub features: Option<&'a Features>,
+}
+
+/// Measure a program: parse it once, read its settings, and hold each number
+/// against its limit.
+#[must_use]
+pub fn study(program: &str, printer: Option<&Printer>, ceiling: Option<(f64, bool)>) -> Study {
+    let slicer = SlicerInfo::read(program);
+    let extruder = Extruder {
+        filament_diameter_mm: printer.map_or_else(
+            || slicer.number("filament_diameter").unwrap_or(1.75),
+            |p| p.filament_diameter_mm,
+        ),
+    };
+    let flow_ceiling = ceiling.map(|(flat, _)| {
+        // The curve is read in order of temperature, however it was written.
+        let mut curve: Vec<(f64, f64)> = printer
+            .map(|p| p.flow_ceiling_curve.iter().map(|[t, v]| (*t, *v)).collect())
+            .unwrap_or_default();
+        curve.sort_by(|a, b| a.0.total_cmp(&b.0));
+        FlowCeiling {
+            flat_mm3_s: flat,
+            curve,
+        }
+    });
+    let default_width_mm = slicer
+        .width_mm("line_width")
+        .or_else(|| slicer.number("nozzle_diameter"))
+        .or_else(|| printer.map(|p| p.nozzle_mm))
+        .unwrap_or(0.45);
+    let features = features::analyze_with(
+        program,
+        features::Options {
+            extruder,
+            ceiling: flow_ceiling.as_ref(),
+            // A printer that heats in its start macro never says the
+            // temperature in the file; the settings block does.
+            start_temp_c: slicer.number("nozzle_temperature"),
+            default_width_mm,
+        },
+    );
+    let evidence = evidence_with(&features, &slicer, program.len(), printer, ceiling);
+    Study {
+        evidence,
+        slicer,
+        features,
+    }
 }
 
 /// Build the file digest. The whole point is the size: this function's output is
 /// kilobytes, and it is what replaces a multi-megabyte attachment.
 #[must_use]
 pub fn digest(program: &str, printer: Option<&Printer>, ceiling: Option<(f64, bool)>) -> Evidence {
-    let extruder = Extruder {
-        filament_diameter_mm: printer.map_or(1.75, |p| p.filament_diameter_mm),
-    };
-    let flow_ceiling = ceiling.map(|(flat, _)| FlowCeiling {
-        flat_mm3_s: flat,
-        curve: printer
-            .map(|p| p.flow_ceiling_curve.iter().map(|[t, v]| (*t, *v)).collect())
-            .unwrap_or_default(),
-    });
-    let feats = features::analyze(program, &extruder, flow_ceiling.as_ref());
-    evidence_from(&feats, program.len(), printer, ceiling)
+    study(program, printer, ceiling).evidence
 }
 
 /// Same digest, from analysis already done (the CLI prints features and diagnoses
@@ -323,6 +507,50 @@ pub fn digest(program: &str, printer: Option<&Printer>, ceiling: Option<(f64, bo
 #[must_use]
 pub fn evidence_from(
     feats: &features::Features,
+    bytes: usize,
+    printer: Option<&Printer>,
+    ceiling: Option<(f64, bool)>,
+) -> Evidence {
+    evidence_with(feats, &SlicerInfo::default(), bytes, printer, ceiling)
+}
+
+/// One runtime command as a line: `SET_VELOCITY_LIMIT x8409: ACCEL 1000..20000`.
+fn runtime_lines(feats: &Features) -> Vec<String> {
+    let show = |v: f64| {
+        let s = format!("{v:.4}");
+        s.trim_end_matches('0').trim_end_matches('.').to_string()
+    };
+    feats
+        .runtime
+        .iter()
+        .take(12)
+        .map(|c| {
+            let params: Vec<String> = c
+                .params
+                .iter()
+                .take(4)
+                .map(|p| {
+                    if (p.max - p.min).abs() < 1e-12 {
+                        format!("{} {}", p.name, show(p.min))
+                    } else {
+                        format!("{} {}..{}", p.name, show(p.min), show(p.max))
+                    }
+                })
+                .collect();
+            if params.is_empty() {
+                format!("{} x{}", c.op, c.count)
+            } else {
+                format!("{} x{}: {}", c.op, c.count, params.join(", "))
+            }
+        })
+        .collect()
+}
+
+/// [`evidence_from`], with the file's settings block.
+#[must_use]
+pub fn evidence_with(
+    feats: &Features,
+    slicer: &SlicerInfo,
     bytes: usize,
     printer: Option<&Printer>,
     ceiling: Option<(f64, bool)>,
@@ -352,9 +580,8 @@ pub fn evidence_from(
             })
         })
         .collect();
-    let overrides: Vec<&String> = feats.firmware_overrides.iter().take(24).collect();
 
-    let file = json!({
+    let mut file = json!({
         "bytes": bytes,
         "lines": feats.lines,
         "layers": feats.layers,
@@ -364,12 +591,17 @@ pub fn evidence_from(
         "retractions": feats.retractions,
         "median_travel_mm": round(feats.median_travel_mm),
         "worst_layers": worst_layers,
-        "runtime_overrides": overrides,
-        "runtime_override_count": feats.firmware_overrides.len(),
+        "runtime_overrides": runtime_lines(feats),
+        "runtime_override_count": feats.runtime.iter().map(|c| c.count).sum::<usize>(),
         "flow": feats.flow.as_ref().map(|f| json!({
             "ceiling_mm3_s": round(f.ceiling_mm3_s),
+            "ceiling_varies": f.ceiling_varies,
             "max_observed_mm3_s": round(f.max_observed_mm3_s),
+            // The ceiling to hold that peak against: the one in force where
+            // it is asked, which a curve can put above the usual one.
+            "max_ceiling_mm3_s": round(f.max_ceiling_mm3_s),
             "at_layer": f.max_layer,
+            "at_feature": f.max_feature,
             "violating_moves": f.violating_moves,
             "extruding_moves": f.extruding_moves,
             "violation_rate": round(f.violation_rate),
@@ -378,12 +610,81 @@ pub fn evidence_from(
             "verdict": f.summary(),
         })),
     });
+    // This program's own counts beside the slicer's, when the file states them.
+    let check = pl_gcode::Check::of(feats, &slicer.declared);
+    if let Some(map) = file.as_object_mut() {
+        if check.made() {
+            let pair = |c: pl_gcode::check::Compared| json!({"counted": round(c.counted), "slicer": round(c.slicer), "agrees": c.agrees});
+            map.insert(
+                "check".into(),
+                json!({
+                    "layers": check.layers.map(pair),
+                    "filament_mm": check.filament_mm.map(pair),
+                    "agrees": check.agrees(),
+                    "said": if check.agrees() {
+                        check.agreement()
+                    } else {
+                        check.problems().join("; ")
+                    },
+                }),
+            );
+        }
+        if feats.travel.count > 0 {
+            map.insert("travel".into(), json!(feats.travel));
+            map.insert("retraction".into(), json!(feats.retraction));
+        }
+        if feats.annotated {
+            map.insert(
+                "features".into(),
+                json!(feats
+                    .by_feature
+                    .iter()
+                    .take(8)
+                    .map(|f| json!({
+                        "feature": f.feature,
+                        "label": f.label,
+                        "speed_mm_s": f.speed_mm_s,
+                        "flow_mm3_s": f.flow_mm3_s,
+                        "flow_max_mm3_s": round(f.flow_max_mm3_s),
+                        "share_of_plastic": f.share_of_plastic,
+                        "pieces": f.pieces,
+                    }))
+                    .collect::<Vec<_>>()),
+            );
+            map.insert("objects".into(), json!(feats.objects.len()));
+            if let Some(g) = &feats.gap_fill {
+                map.insert("gap_fill".into(), json!(g));
+            }
+            if let Some(w) = &feats.visible_wall {
+                map.insert("visible_wall".into(), json!(w));
+            }
+            if let Some(u) = &feats.unsupported {
+                map.insert(
+                    "unsupported".into(),
+                    json!({
+                        "layers_checked": u.layers_checked,
+                        "solid_mm": u.solid_mm,
+                        "solid_over_air_mm": u.solid_over_air_mm,
+                        "longest_solid_span_mm": u.longest_solid_span_mm,
+                        "solid": u.solid.iter().take(3).collect::<Vec<_>>(),
+                        "longest_bridge_span_mm": u.longest_bridge_span_mm,
+                        "bridges": u.bridges.iter().take(2).collect::<Vec<_>>(),
+                        "complete": u.complete,
+                    }),
+                );
+            }
+        }
+    }
 
     Evidence {
         printer: printer.map(|p| {
             let mut pe = PrinterEvidence::from(p);
             if let Some((c, measured)) = ceiling {
-                pe.ceiling_mm3_s = c;
+                // The ceiling this print is held to: with a measured curve,
+                // the curve at the temperature most of it is printed at. The
+                // same number as the flow block carries, so the evidence
+                // never states two.
+                pe.ceiling_mm3_s = feats.flow.as_ref().map_or(c, |f| f.ceiling_mm3_s);
                 pe.ceiling_measured = measured;
             }
             pe
@@ -394,6 +695,8 @@ pub fn evidence_from(
         images_delivered: false,
         notes: None,
         source: None,
+        findings: findings::findings(feats, slicer, ceiling),
+        sliced_with: SlicedWith::read(slicer),
     }
 }
 
@@ -410,7 +713,7 @@ fn round(v: f64) -> f64 {
 // ---------------------------------------------------------------------------
 
 /// A cause the model believes is in play.
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
 pub struct Cause {
     /// Fault family, ideally one of [`pl_causal`]'s ids.
     pub fault: String,
@@ -423,6 +726,12 @@ pub struct Cause {
     /// Which number or which photo region supports it.
     #[serde(default)]
     pub evidence: Option<String>,
+    /// Where that evidence comes from: `file`, `printer`, `photo`, `notes`, or
+    /// `prior` for general experience with nothing in this evidence behind it.
+    /// Empty when the model did not say. Asked for so that what was measured
+    /// and what was inferred stay apart on the page.
+    #[serde(default)]
+    pub basis: String,
     /// The one metric this cause predicts, e.g. `line_width_mm`. Empty when the
     /// model will not commit to a number — and then the cause is untestable by
     /// [`pl_causal::rank_tests`], which is the point of asking.
@@ -432,6 +741,9 @@ pub struct Cause {
     #[serde(default)]
     pub prediction: Option<f64>,
 }
+
+/// The sources a cause may claim.
+pub const BASES: &[&str] = &["file", "printer", "photo", "notes", "prior"];
 
 /// One recommended change, before validation.
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -459,6 +771,72 @@ pub struct RawChange {
     pub order: Option<usize>,
 }
 
+/// A lever the evidence argues against.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+pub struct RuledOut {
+    /// The setting or lever, a catalog key where there is one.
+    #[serde(default, alias = "setting", alias = "name")]
+    pub lever: String,
+    /// The number that argues against it.
+    #[serde(default, alias = "why", alias = "reason")]
+    pub because: String,
+    /// True when the file itself says so; false when it is the model's reading.
+    #[serde(default)]
+    pub measured: bool,
+}
+
+/// Something to do that costs no print and separates two causes.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+pub struct Check {
+    /// What to do, exactly, with the command where there is one.
+    #[serde(default, alias = "do", alias = "check")]
+    pub action: String,
+    /// What it means if the thing happens.
+    #[serde(default, alias = "if_yes")]
+    pub if_so: String,
+    /// What it means if it does not.
+    #[serde(default, alias = "if_no")]
+    pub if_not: String,
+    /// How long it takes, minutes.
+    #[serde(default)]
+    pub minutes: f64,
+}
+
+/// Read a list whose items may be the agreed object or a bare sentence.
+///
+/// Without a JSON schema to hold it, a model writes `["retraction is fine"]`
+/// where an object was asked for. One malformed item must not cost the whole
+/// sample, so each is read on its own and a bare string becomes the item's
+/// main field.
+fn lenient<'de, D, T>(d: D, from_text: fn(String) -> T) -> Result<Vec<T>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: serde::de::DeserializeOwned,
+{
+    let items = Option::<Vec<Value>>::deserialize(d)?.unwrap_or_default();
+    Ok(items
+        .into_iter()
+        .filter_map(|v| match v {
+            Value::String(s) => Some(from_text(s)),
+            other => serde_json::from_value(other).ok(),
+        })
+        .collect())
+}
+
+fn ruled_out_list<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Vec<RuledOut>, D::Error> {
+    lenient(d, |text| RuledOut {
+        because: text,
+        ..RuledOut::default()
+    })
+}
+
+fn check_list<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Vec<Check>, D::Error> {
+    lenient(d, |text| Check {
+        action: text,
+        ..Check::default()
+    })
+}
+
 /// One sample's answer.
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct Suggestion {
@@ -478,6 +856,12 @@ pub struct Suggestion {
     /// Measurements that would settle it.
     #[serde(default)]
     pub measurements_needed: Vec<String>,
+    /// Levers the evidence argues against.
+    #[serde(default, deserialize_with = "ruled_out_list")]
+    pub ruled_out: Vec<RuledOut>,
+    /// Checks that cost no print, cheapest first.
+    #[serde(default, deserialize_with = "check_list")]
+    pub checks: Vec<Check>,
 }
 
 /// The JSON schema the model is held to.
@@ -490,7 +874,7 @@ pub fn schema() -> Value {
     json!({
         "type": "object",
         "additionalProperties": false,
-        "required": ["summary", "causes", "changes", "cannot_tell_apart", "measurements_needed"],
+        "required": ["summary", "causes", "changes", "ruled_out", "checks", "cannot_tell_apart", "measurements_needed"],
         "properties": {
             "summary": {"type": "string", "description": "Two or three sentences: what you think happened and what the single most likely fix is."},
             "causes": {
@@ -499,12 +883,13 @@ pub fn schema() -> Value {
                 "items": {
                     "type": "object",
                     "additionalProperties": false,
-                    "required": ["fault", "param", "confidence", "evidence", "metric", "prediction"],
+                    "required": ["fault", "param", "confidence", "evidence", "basis", "metric", "prediction"],
                     "properties": {
                         "fault": {"type": "string", "description": "snake_case fault id, e.g. under_extrusion"},
                         "param": {"type": "string", "description": "the parameter it points at, e.g. pressure_advance"},
                         "confidence": {"type": "number"},
                         "evidence": {"type": "string", "description": "the number or photo region this rests on; 'the photo' alone is not evidence"},
+                        "basis": {"type": "string", "enum": BASES, "description": "where that evidence comes from; 'prior' means general experience and nothing in this evidence"},
                         "metric": {"type": "string", "description": "the metric this cause predicts, snake_case with units, e.g. line_width_mm; empty string if you will not commit"},
                         "prediction": {"type": "number", "description": "the value predicted for that metric if this cause is right; 0 if unknown"}
                     }
@@ -521,10 +906,38 @@ pub fn schema() -> Value {
                         "setting": {"type": "string"},
                         "direction": {"type": "string", "enum": ["up", "down", "set", "both"]},
                         "value": {"description": "number for numeric settings, option name for a choice setting"},
-                        "current": {"description": "the value in the evidence, or null if unknown"},
+                        "current": {"description": "the value in 'What the file was sliced with', or null if it is not there"},
                         "why": {"type": "string"},
                         "confidence": {"type": "number"},
                         "order": {"type": "integer"}
+                    }
+                }
+            },
+            "ruled_out": {
+                "type": "array",
+                "description": "Levers the evidence argues against, each with the number that does it. Empty if none.",
+                "items": {
+                    "type": "object",
+                    "additionalProperties": false,
+                    "required": ["lever", "because"],
+                    "properties": {
+                        "lever": {"type": "string", "description": "a catalog key where there is one, e.g. retraction_length"},
+                        "because": {"type": "string", "description": "the measured fact that argues against it"}
+                    }
+                }
+            },
+            "checks": {
+                "type": "array",
+                "description": "Checks that cost no print and separate two causes, cheapest first. Empty if none.",
+                "items": {
+                    "type": "object",
+                    "additionalProperties": false,
+                    "required": ["action", "if_so", "if_not", "minutes"],
+                    "properties": {
+                        "action": {"type": "string", "description": "what to do, exactly, with the G-code line if there is one"},
+                        "if_so": {"type": "string", "description": "what it means if the thing happens"},
+                        "if_not": {"type": "string", "description": "what it means if it does not"},
+                        "minutes": {"type": "number"}
                     }
                 }
             },
@@ -593,6 +1006,15 @@ pub fn hypotheses(causes: &[Cause]) -> Vec<pl_causal::Hypothesis> {
         .collect()
 }
 
+/// How the warning begins when this program's count of a file does not match
+/// the slicer's own. The check is [`pl_gcode::check`].
+pub const MISREAD: &str = "printlab's reading of this file does not match the slicer's";
+
+/// How the warning about answers that named different faults begins. The page
+/// says the same thing beside its row of votes, and leaves out a warning that
+/// starts like this so it is not said twice.
+pub const DISAGREED: &str = "the answers disagreed about the fault";
+
 /// Which test to print to separate the causes, cheapest-decisive first.
 ///
 /// The score is `separation * coverage / minutes`, so a three-minute strip that
@@ -615,19 +1037,23 @@ pub fn recommend_tests(causes: &[Cause]) -> Vec<Value> {
             let runtime = r
                 .test
                 .runtime_only
-                .then(|| sweep_scripts(&r.test.id, &r.test.metric, &hs))
+                .then(|| sweep_scripts(&r.test.id))
                 .filter(|v: &Vec<String>| !v.is_empty())
-                .map(|v| v.join("
-"));
+                .map(|v| v.join("\n"));
+            let (what, unit) = metric_words(&r.test.metric);
+            let apart = trim_number(r.separation);
             json!({
                 "id": r.test.id,
+                "name": test_name(&r.test.id),
                 "metric": r.test.metric,
+                "measures": if unit.is_empty() { what.clone() } else { format!("{what}, {unit}") },
                 "minutes": r.test.minutes,
                 "separates": separates,
                 "separation": (r.separation * 1e4).round() / 1e4,
                 "why": format!(
-                    "the causes disagree about {metric} by {sep:.3}, which one {:.0}-minute print settles",
-                    r.test.id, metric = r.test.metric, sep = r.separation
+                    "the leading causes predict a {what} {apart}{gap}{unit} apart, which one {:.0}-minute print settles",
+                    r.test.minutes,
+                    gap = if unit.is_empty() { "" } else { " " },
                 ),
                 "generate": slug(&r.test.id).map(|artifact| {
                     format!("printlab sweep {artifact} --out {id}.gcode", id = r.test.id)
@@ -636,6 +1062,38 @@ pub fn recommend_tests(causes: &[Cause]) -> Vec<Value> {
             })
         })
         .collect()
+}
+
+/// A measurement's name in words and its unit, for a sentence a person reads.
+fn metric_words(metric: &str) -> (String, &'static str) {
+    match metric {
+        "line_width_mm" => ("line width".into(), "mm"),
+        "corner_radius_mm" => ("corner radius".into(), "mm"),
+        "mass_g" => ("mass".into(), "g"),
+        "string_area_mm2" => ("string area".into(), "mm²"),
+        other => (other.replace('_', " "), ""),
+    }
+}
+
+/// `retraction_tower@1` as a title: "Retraction tower".
+fn test_name(id: &str) -> String {
+    let base = id.split('@').next().unwrap_or(id).replace('_', " ");
+    let mut chars = base.chars();
+    match chars.next() {
+        Some(first) => first.to_uppercase().chain(chars).collect(),
+        None => base,
+    }
+}
+
+/// A number as a person writes it: three decimals at most, no trailing zeros.
+fn trim_number(v: f64) -> String {
+    let text = format!("{v:.3}");
+    let text = text.trim_end_matches('0').trim_end_matches('.');
+    if text.is_empty() || text == "-" {
+        "0".into()
+    } else {
+        text.to_string()
+    }
 }
 
 /// The `printlab sweep` argument that regenerates an artifact, so the report
@@ -649,27 +1107,23 @@ fn slug(id: &str) -> Option<&'static str> {
     }
 }
 
-/// The Klipper lines that sweep a runtime-testable artifact's parameter.
-fn sweep_scripts(test_id: &str, metric: &str, hs: &[pl_causal::Hypothesis]) -> Vec<String> {
-    let values: Vec<f64> = {
-        let mut v: Vec<f64> = hs.iter().filter_map(|h| h.predicts(metric)).collect();
-        v.sort_by(f64::total_cmp);
-        v.dedup();
-        v
-    };
-    let tunable = match test_id {
-        "corner_grid@1" => Some(pl_moonraker::Tunable::PressureAdvance),
-        "retraction_tower@1" => Some(pl_moonraker::Tunable::RetractionLength),
-        _ => None,
-    };
-    let Some(t) = tunable else {
-        return Vec::new();
-    };
-    values
-        .into_iter()
-        .map(|v| t.script(v))
-        .chain(std::iter::once(t.script(0.0)))
-        .collect()
+/// The Klipper lines a runtime-swept artifact steps through, in order.
+///
+/// These are the values the artifact itself lays down, one region each. They
+/// used to be built from the causes' predictions, which are values of the
+/// *measurement* (a corner radius, an area of string) and not of the setting:
+/// a predicted 40 mm² of string became `RETRACT_LENGTH=40`. An artifact with
+/// no generator gets no lines rather than invented ones.
+fn sweep_scripts(test_id: &str) -> Vec<String> {
+    use pl_patterns::{Artifact, CornerGrid};
+    match test_id {
+        "corner_grid@1" => CornerGrid::default()
+            .regions()
+            .iter()
+            .map(|r| pl_moonraker::Tunable::PressureAdvance.script(r.value))
+            .collect(),
+        _ => Vec::new(),
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -679,13 +1133,20 @@ fn sweep_scripts(test_id: &str, metric: &str, hs: &[pl_causal::Hypothesis]) -> V
 /// A change that survived validation, ready to render.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct Change {
-    /// OrcaSlicer config key.
+    /// The catalog's name for the setting.
     pub key: String,
-    /// The label OrcaSlicer shows.
+    /// The key OrcaSlicer stores it under, where that is not the catalog's:
+    /// the bed temperature is kept once per plate type.
+    #[serde(default)]
+    pub config_key: Option<String>,
+    /// What the setting is, in words.
     pub label: String,
-    /// `Prepare > Filament > Settings > Pressure advance`.
+    /// `Process > Speed > Other layers speed > Outer wall`.
     pub path: String,
-    /// Which dialog, as text: filament / process / machine / external.
+    /// How to get to the tab that path starts at.
+    #[serde(default)]
+    pub how_to_open: String,
+    /// Which tab, as text: filament / process / machine / external.
     pub scope: String,
     /// What scope means for where to look, e.g. "per-filament".
     pub scope_note: String,
@@ -697,9 +1158,13 @@ pub struct Change {
     /// The suggested option, when the setting is a choice.
     #[serde(default)]
     pub value_text: Option<String>,
-    /// The value it has now, as reported by the model from the evidence.
+    /// The value it has now.
     #[serde(default)]
     pub current: Option<String>,
+    /// Where `current` came from: `file` when it was read from the file's own
+    /// settings block, `model` when the model supplied it and nothing checked.
+    #[serde(default)]
+    pub current_from: Option<String>,
     /// `up` / `down` / `set` / `both`.
     pub direction: String,
     /// Mechanism, in the model's words.
@@ -713,10 +1178,18 @@ pub struct Change {
     #[serde(default)]
     pub clamped_from: Option<f64>,
     /// A Klipper line that tests this without re-slicing, when the knob is
-    /// runtime-settable. This is what makes a confirmation print minutes, not
-    /// hours.
+    /// runtime-settable *and* the line would last through this file. This is
+    /// what makes a confirmation print minutes, not hours.
     #[serde(default)]
     pub runtime_script: Option<String>,
+    /// What the runtime line changes besides this setting — or, when there is
+    /// no line, why one would not work on this file.
+    #[serde(default)]
+    pub runtime_note: Option<String>,
+    /// A fact from the file that argues against this change. The change is
+    /// still shown: the person decides, knowing what the file says.
+    #[serde(default)]
+    pub caution: Option<String>,
 }
 
 /// A recommendation the model made that could not be honoured, and why.
@@ -760,6 +1233,12 @@ pub struct Diagnosis {
     pub cannot_tell_apart: Vec<String>,
     /// What to measure next.
     pub measurements_needed: Vec<String>,
+    /// Levers the evidence argues against: the file's first, then the model's.
+    #[serde(default)]
+    pub ruled_out: Vec<RuledOut>,
+    /// Checks that cost no print, quickest first.
+    #[serde(default)]
+    pub checks: Vec<Check>,
     /// Sample agreement.
     pub agreement: Agreement,
 }
@@ -819,6 +1298,31 @@ pub fn now_utc() -> String {
         .unwrap_or_else(|_| "1970-01-01T00:00:00Z".into())
 }
 
+/// Where a run is, for a caller that wants to show more than a spinner.
+///
+/// A diagnosis takes as long as the model does, which is minutes on a small
+/// GPU. "Still working" is not information; "second of three answers" is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(tag = "stage", rename_all = "snake_case")]
+pub enum Stage {
+    /// Fetching the program and the printer's state.
+    Reading,
+    /// Turning the program into numbers.
+    Measuring,
+    /// Waiting for one of the model's answers.
+    Asking {
+        /// Which answer, from 1.
+        sample: usize,
+        /// Of how many.
+        of: usize,
+    },
+    /// Checking the answers against the catalog and the file.
+    Checking,
+}
+
+/// A callback told each [`Stage`] as a run reaches it.
+pub type OnStage<'a> = &'a (dyn Fn(Stage) + Send + Sync);
+
 // ---------------------------------------------------------------------------
 // The prompt
 // ---------------------------------------------------------------------------
@@ -833,22 +1337,28 @@ pub fn instructions(cfg: &Config) -> String {
     let mut s = String::new();
     s.push_str(
         "You are a diagnosis engineer for FDM prints running Klipper, sliced in \
-         OrcaSlicer. You are given measurements, not vibes: a numeric digest of \
-         the exact G-code that printed the bad part, the printer's live Klipper \
-         configuration, and photographs.\n\n\
+         OrcaSlicer. You are given measurements, not vibes: findings computed from \
+         the exact G-code that printed the bad part, the settings it was sliced \
+         with, the printer's live Klipper configuration, and photographs.\n\n\
          YOUR JOB\n\
          Decide which fault family explains the evidence, then name the specific \
          OrcaSlicer settings to change, in the order they should be tried. You are \
          not being paid for confidence; you are being paid for being right about \
-         which one thing to change first.\n\n\
-         RULES\n\
+         which one thing to change first.\n\n",
+    );
+    s.push_str(&method::prompt_section());
+    s.push_str(
+        "\nRULES\n\
          1. `changes[].setting` MUST be a key from the catalog below. If the fix you \
             want is not in the catalog, put it in `measurements_needed` or say so in \
             `summary` instead - never invent a key name.\n\
-         2. The numbers outrank the photograph. If `flow.max_observed_mm3_s` exceeds \
-            the ceiling, the hotend cannot melt what the file asked for and that is \
-            the primary cause whatever the surface looks like. If the ceiling is \
-            marked ASSUMED, say so and treat the verdict as provisional.\n\
+         2. The numbers outrank the photograph. \"What the file shows\" lists facts \
+            computed from the file; a HIGH one is the primary cause unless another \
+            fact contradicts it, whatever the surface looks like. If \
+            `flow.max_observed_mm3_s` exceeds `flow.max_ceiling_mm3_s`, the ceiling \
+            in force where that peak is asked, the hotend cannot melt \
+            what the file asked for. If the ceiling is marked ASSUMED, say so and \
+            treat the verdict as provisional.\n\
          3. One change per print. Order the list; say explicitly that items after \
             the first are only to be tried after the first is measured. Changing two \
             things at once teaches you nothing about either.\n\
@@ -859,9 +1369,12 @@ pub fn instructions(cfg: &Config) -> String {
          5. Prefer a change that Klipper can test at runtime (marked below) over one \
             needing a re-slice, when both explain the evidence: it costs minutes \
             instead of hours.\n\
-         6. Give a `value`, not only a direction. Use OrcaSlicer's units. Move the \
-            smallest amount that could plausibly fix it: for flow-type ratios a first \
-            step is +/-0.01 to 0.03, for temperatures 5-10 C, for speeds 10-20%.\n\
+         6. Give a `value`, not only a direction. Use OrcaSlicer's units. `current` \
+            is the value under \"What the file was sliced with\": copy it from \
+            there, or give null - never guess it, and never recommend the value a \
+            setting already has. Move the smallest amount that could plausibly fix \
+            it: for flow-type ratios a first step is +/-0.01 to 0.03, for \
+            temperatures 5-10 C, for speeds 10-20%.\n\
          7. `why` must cite the evidence: a number, a layer, a config value, or a \
             named region of a photo. \"This usually helps\" is not a reason.\n\
          8. Do not recommend cosmetic or unrelated settings. Do not recommend \
@@ -875,8 +1388,22 @@ pub fn instructions(cfg: &Config) -> String {
             bulge_mm, layer_shift_mm.\n\
          9. Wet filament, a worn nozzle, a loose belt and a failing heater are not \
             slicer settings. When the pattern points at one of those, say it in \
-            `summary` and put it in `measurements_needed`; do not dress it up as a \
-            flow change.\n\n\
+            `summary`, put the check that would show it in `checks`, and what to \
+            measure in `measurements_needed`; do not dress it up as a flow change.\n\
+         10. `causes[].basis` says where the evidence for that cause comes from: \
+            `file` (a number from the file or its settings), `printer` (the live \
+            Klipper state), `photo`, `notes` (what the operator wrote), or `prior` \
+            (general experience, nothing in this evidence). `prior` is allowed, and \
+            it is better than a `photo` you cannot localize.\n\
+         11. `ruled_out` lists levers the evidence argues AGAINST, each with the \
+            number that does it. Where \"What the file shows\" rules a setting out, \
+            do not recommend that setting unless you say what the finding missed.\n\
+         12. `checks` lists what the person can do WITHOUT printing to separate two \
+            causes, quickest first: the exact action (with the G-code line if there \
+            is one), what it means if it happens (`if_so`), what it means if it does \
+            not (`if_not`), and the minutes it takes. A purge in the air, a cold \
+            pull, weighing a spool before and after drying: these come before a \
+            test print.\n\n\
          The answer is JSON only, matching the schema. No prose outside it.\n",
     );
     if let Some(extra) = cfg
@@ -900,8 +1427,9 @@ pub fn instructions(cfg: &Config) -> String {
         "\nRUNTIME-TESTABLE (no re-slice, test this print): pressure_advance \
          [SET_PRESSURE_ADVANCE], accel / velocity / square_corner_velocity \
          [SET_VELOCITY_LIMIT], retraction_length / retraction_speed \
-         [SET_RETRACTION], fan [SET_FAN_SPEED], nozzle_temp [M104], bed_temp \
-         [M140].\n",
+         [SET_RETRACTION, firmware retraction only], fan [M106], nozzle_temp \
+         [M104], bed_temp [M140]. A file that sets one of these itself, again and \
+         again, overwrites a typed value; the report says so for you.\n",
     );
     s
 }
@@ -917,13 +1445,23 @@ pub fn user_text(ev: &Evidence) -> String {
                 "{} ({}): nozzle {} mm, nominal layer {} mm, filament {} mm\n",
                 p.label, p.name, p.nozzle_mm, p.layer_height_mm, p.filament_diameter_mm
             ));
+            let varies = ev
+                .file
+                .pointer("/flow/ceiling_varies")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
             s.push_str(&format!(
-                "Melt ceiling: {} mm^3/s [{}]\n\n",
+                "Melt ceiling: {} mm^3/s [{}{}]\n\n",
                 p.ceiling_mm3_s,
                 if p.ceiling_measured {
                     "measured"
                 } else {
                     "ASSUMED - not measured for this hotend"
+                },
+                if varies {
+                    "; it moves with the nozzle temperature, and this is its value where most of the file is printed"
+                } else {
+                    ""
                 }
             ));
         }
@@ -939,9 +1477,86 @@ pub fn user_text(ev: &Evidence) -> String {
         s.push_str("(this is the printer's own `configfile`, not the slicer's assumption)\n\n");
     }
 
+    s.push_str("## What the file was sliced with\n");
+    match &ev.sliced_with {
+        Some(w) => {
+            let mut who: Vec<String> = Vec::new();
+            who.extend(w.generator.clone());
+            who.extend(w.filament_profile.as_ref().map(|f| match &w.filament_type {
+                Some(t) => format!("filament profile \"{f}\" ({t})"),
+                None => format!("filament profile \"{f}\""),
+            }));
+            who.extend(
+                w.process_profile
+                    .as_ref()
+                    .map(|p| format!("process profile \"{p}\"")),
+            );
+            who.extend(
+                w.printer_profile
+                    .as_ref()
+                    .map(|p| format!("printer profile \"{p}\"")),
+            );
+            who.extend(w.nozzle_mm.map(|n| format!("nozzle {n} mm")));
+            who.extend(
+                w.nozzle_range_c
+                    .map(|[lo, hi]| format!("filament profile's nozzle range {lo} to {hi} C")),
+            );
+            if !who.is_empty() {
+                s.push_str(&who.join("; "));
+                s.push('\n');
+            }
+            s.push_str(
+                "Read from the file's own settings block. These are the values in force: \
+                 use them as `current`.\n",
+            );
+            for now in &w.settings {
+                s.push_str(&format!(
+                    "{} = {}\n",
+                    now.key,
+                    pl_orca::with_unit(&now.value, &now.unit)
+                ));
+            }
+            s.push('\n');
+        }
+        None => s.push_str(
+            "unavailable - the file carries no settings block, so the current value of every \
+             setting is UNKNOWN: give `current` as null\n\n",
+        ),
+    }
+
+    s.push_str("## What the file shows\n");
+    if ev.findings.is_empty() {
+        s.push_str("Nothing in the file crossed a limit. That is a finding too: look outside the file.\n\n");
+    } else {
+        s.push_str(
+            "Computed from the file, not estimated. Each is a fact; weigh the HIGH ones first.\n",
+        );
+        for f in &ev.findings {
+            s.push_str(&format!(
+                "- [{}] {} {}",
+                f.weight.to_uppercase(),
+                f.text,
+                f.means
+            ));
+            if !f.settings.is_empty() {
+                s.push_str(&format!(" (settings: {})", f.settings.join(", ")));
+            }
+            if !f.rules_out.is_empty() {
+                s.push_str(&format!(" (RULES OUT: {})", f.rules_out.join(", ")));
+            }
+            if let Some(advice) = &f.advice {
+                s.push_str(&format!(" (not a setting: {advice})"));
+            }
+            s.push('\n');
+        }
+        s.push('\n');
+    }
+
     s.push_str("## The G-code that produced the defect\n");
     s.push_str("Derived from the file itself; the file was not sent.\n");
-    s.push_str(&serde_json::to_string_pretty(&ev.file).unwrap_or_else(|_| "{}".into()));
+    // Compact on purpose: indentation is a third of a pretty-printed digest,
+    // and a model with a small context window reads every byte of it.
+    s.push_str(&serde_json::to_string(&ev.file).unwrap_or_else(|_| "{}".into()));
     s.push_str("\n\n");
 
     s.push_str("## Photographs\n");
@@ -990,20 +1605,121 @@ pub fn user_text(ev: &Evidence) -> String {
 
     s.push_str("## Now answer\n");
     s.push_str(
-        "JSON only. Rank the causes, then order the OrcaSlicer changes, then state \
-         what you cannot tell apart and what measurement would settle it.",
+        "JSON only. Rank the causes and say what each rests on, order the OrcaSlicer \
+         changes, say what the evidence rules out, give the checks that cost no print, \
+         then state what you cannot tell apart and what measurement would settle it.",
     );
     s
 }
 
 // ---------------------------------------------------------------------------
-// Validation against the catalog
+// Validation against the catalog and the file
 // ---------------------------------------------------------------------------
 
 /// Check one sample's suggestion against the catalog. Returns the changes that
 /// survived and the ones that did not.
 #[must_use]
 pub fn validate(s: &Suggestion) -> (Vec<Change>, Vec<Rejected>) {
+    validate_with(s, Facts::default())
+}
+
+/// Why a value typed at the console would not last through this file, when it
+/// would not.
+///
+/// A runtime line is offered because it saves a re-slice. On a file that sets
+/// the same knob itself on every feature it saves nothing: the typed value is
+/// gone within a second, the print comes out the same, and the person
+/// concludes the setting does not matter. Saying "this one needs a re-slice"
+/// is the useful answer.
+fn overwritten(tunable: pl_moonraker::Tunable, feats: &Features) -> Option<String> {
+    use pl_moonraker::Tunable as T;
+    if matches!(tunable, T::RetractionLength | T::RetractionSpeed) {
+        // `SET_RETRACTION` configures firmware retraction and nothing else.
+        if feats.retraction.count > 0 && !feats.retraction.firmware {
+            return Some(
+                "this file retracts with its own moves, so SET_RETRACTION changes nothing: \
+                 it needs a re-slice"
+                    .into(),
+            );
+        }
+        return None;
+    }
+    let (op, param) = tunable.command();
+    // How often the file sets the knob itself. A zero is a heater or a fan
+    // switched off, which sets nothing a print runs at.
+    let set = |op: &str, param: &str| {
+        feats
+            .runtime_command(op)
+            .and_then(|c| c.params.iter().find(|p| p.name == param))
+            .map_or(0, |p| p.count - p.zeros)
+    };
+    let mut times = set(op, param);
+    let mut named = format!("{op} {param}");
+    // The same knob under another command: `M204` sets acceleration as well,
+    // and the waiting forms of the temperature commands set the same target.
+    let other = match tunable {
+        T::Accel => Some(("M204", set("M204", "S").max(set("M204", "P")))),
+        T::ExtruderTemp => Some(("M109", set("M109", "S"))),
+        T::BedTemp => Some(("M190", set("M190", "S"))),
+        _ => None,
+    };
+    if let Some((op2, n)) = other.filter(|(_, n)| *n > 0) {
+        times += n;
+        named = format!("{named} and {op2}");
+    }
+    // Once is how a slicer applies a setting at the start, and a temperature
+    // up to three times: a preheat, the first layer, the rest. A value typed
+    // later outlives those. More means the file sets it per feature or per layer.
+    let allowed = match tunable {
+        T::ExtruderTemp | T::BedTemp => 3,
+        _ => 1,
+    };
+    (times > allowed).then(|| {
+        format!(
+            "the file sets this itself {} times ({named}), so a value typed at the \
+             console is overwritten at once: it needs a re-slice",
+            findings::count(times)
+        )
+    })
+}
+
+/// Give a change the runtime line that tests it, when one would work here.
+fn attach_runtime(change: &mut Change, setting: &pl_orca::Setting, facts: Facts<'_>) {
+    change.runtime_script = None;
+    change.runtime_note = None;
+    let (Some(value), Some(tunable)) = (change.value, setting.tunable) else {
+        return;
+    };
+    if let Some(why) = facts.features.and_then(|f| overwritten(tunable, f)) {
+        change.runtime_note = Some(why);
+        return;
+    }
+    change.runtime_script = setting.runtime_script(value);
+    change.runtime_note = setting.runtime_note().map(str::to_string);
+}
+
+/// A choice as the model wrote it: a name, or `true`/`1` for an on/off setting.
+fn option_text(v: &Value) -> Option<String> {
+    match v {
+        Value::String(s) => Some(s.trim().to_string()),
+        Value::Bool(b) => Some(b.to_string()),
+        Value::Number(n) => Some(n.to_string()),
+        _ => None,
+    }
+    .filter(|s| !s.is_empty())
+}
+
+/// [`validate`], against what the file itself says.
+///
+/// With the file's settings known, `current` is read from them rather than
+/// taken on the model's word, a change to the value a setting already has is
+/// dropped, and the direction follows the two numbers. With its runtime
+/// commands known, a console line is offered only where it would last.
+#[must_use]
+pub fn validate_with(s: &Suggestion, facts: Facts<'_>) -> (Vec<Change>, Vec<Rejected>) {
+    let get = |key: &str| -> Option<String> {
+        facts.slicer.and_then(|sl| sl.get(key)).map(str::to_string)
+    };
     let mut changes = Vec::new();
     let mut rejected = Vec::new();
     let mut ordered = s.changes.clone();
@@ -1049,27 +1765,17 @@ pub fn validate(s: &Suggestion) -> (Vec<Change>, Vec<Rejected>) {
                 }
             }
         } else {
-            let want = c.value.as_ref().and_then(Value::as_str).map(str::trim);
-            match want {
-                Some(w) => {
-                    match setting
-                        .options
-                        .iter()
-                        .find(|o| o.eq_ignore_ascii_case(w) || w.eq_ignore_ascii_case(o))
-                    {
-                        Some(o) => value_text = Some((*o).to_string()),
-                        None => {
-                            rejected.push(Rejected {
-                                setting: c.setting.clone(),
-                                reason: format!(
-                                    "{w:#?} is not one of {}",
-                                    setting.options.join(" | ")
-                                ),
-                            });
-                            continue;
-                        }
+            match c.value.as_ref().and_then(option_text) {
+                Some(w) => match setting.option_named(&w) {
+                    Some(o) => value_text = Some(o.to_string()),
+                    None => {
+                        rejected.push(Rejected {
+                            setting: c.setting.clone(),
+                            reason: format!("{w:#?} is not one of {}", setting.options.join(" | ")),
+                        });
+                        continue;
                     }
-                }
+                },
                 None => {
                     rejected.push(Rejected {
                         setting: c.setting.clone(),
@@ -1080,23 +1786,103 @@ pub fn validate(s: &Suggestion) -> (Vec<Change>, Vec<Rejected>) {
             }
         }
 
-        changes.push(Change {
+        let now = setting.current(&get);
+        if let Some(now) = &now {
+            // Compared as the model wrote it as well as after clamping: a file
+            // already outside the envelope must not turn "leave it at 65" into
+            // "change 65 to the envelope's edge".
+            let asked = c.value.as_ref().and_then(number);
+            let near = |a: f64, b: f64| (a - b).abs() < setting.step / 2.0;
+            let same = match (value, now.number, value_text.as_deref()) {
+                (Some(v), Some(n), _) => {
+                    near(v, setting.quantize(n)) || asked.is_some_and(|a| near(a, n))
+                }
+                (None, _, Some(t)) => t.eq_ignore_ascii_case(&now.text),
+                _ => false,
+            };
+            if same {
+                rejected.push(Rejected {
+                    setting: c.setting.clone(),
+                    reason: format!(
+                        "already {} in this file: nothing to change",
+                        pl_orca::with_unit(&now.text, setting.unit)
+                    ),
+                });
+                continue;
+            }
+            // Held to the envelope, a value can land on the other side of
+            // what the file already has: asked 800 up from 700 and held to
+            // 600, it would read as a change down. That is not what was asked,
+            // and no change inside the envelope is.
+            if let (Some(asked), Some(v), Some(n)) = (clamped_from, value, now.number) {
+                let side = |x: f64| {
+                    if (x - n).abs() < setting.step / 2.0 {
+                        0.0
+                    } else {
+                        (x - n).signum()
+                    }
+                };
+                if side(v) != side(asked) {
+                    rejected.push(Rejected {
+                        setting: c.setting.clone(),
+                        reason: format!(
+                            "the model asked for {asked}, outside the {} to {} this catalog allows, \
+                             and the file already has {}: no change within it goes the way it asked",
+                            setting.min,
+                            setting.max,
+                            pl_orca::with_unit(&now.text, setting.unit)
+                        ),
+                    });
+                    continue;
+                }
+            }
+        }
+        // Two numbers say which way it moves; the model's word is the fallback.
+        let direction = match (value, now.as_ref().and_then(|n| n.number)) {
+            (Some(v), Some(n)) if v > n => "up".to_string(),
+            (Some(v), Some(n)) if v < n => "down".to_string(),
+            _ => direction,
+        };
+        let (current, current_from) = match now {
+            Some(now) => (Some(now.text), Some("file".to_string())),
+            None => {
+                let claimed = c
+                    .current
+                    .as_ref()
+                    .filter(|v| !v.is_null())
+                    .map(show_value)
+                    .filter(|v| !v.trim().is_empty());
+                let from = claimed.as_ref().map(|_| "model".to_string());
+                (claimed, from)
+            }
+        };
+
+        let mut change = Change {
             key: setting.key.to_string(),
+            config_key: setting
+                .config_key(&get)
+                .filter(|k| k.as_str() != setting.key),
             label: setting.label.to_string(),
             path: setting.path(),
+            how_to_open: setting.scope.how_to_open().to_string(),
             scope: format!("{:?}", setting.scope).to_ascii_lowercase(),
             scope_note: setting.scope.blurb().to_string(),
             unit: setting.unit.to_string(),
             value,
             value_text,
-            current: c.current.as_ref().map(show_value),
+            current,
+            current_from,
             direction,
             why: c.why.unwrap_or_default(),
             confidence: c.confidence.unwrap_or(0.5).clamp(0.0, 1.0),
             support: 1,
             clamped_from,
-            runtime_script: value.and_then(|v| setting.runtime_script(v)),
-        });
+            runtime_script: None,
+            runtime_note: None,
+            caution: None,
+        };
+        attach_runtime(&mut change, &setting, facts);
+        changes.push(change);
     }
     (changes, rejected)
 }
@@ -1125,6 +1911,48 @@ fn show_value(v: &Value) -> String {
 /// taken from a sample that agreed - so the prose cannot contradict the votes.
 #[must_use]
 pub fn aggregate(samples: &[Suggestion], requested: usize) -> Diagnosis {
+    aggregate_with(samples, requested, Facts::default(), &[])
+}
+
+/// One setting-and-direction as several samples proposed it.
+struct Proposal {
+    change: Change,
+    values: Vec<f64>,
+    options: Vec<String>,
+    /// Values that were held to the envelope, beside what was asked.
+    clamps: Vec<(f64, f64)>,
+    place: usize,
+}
+
+fn middle(values: &mut [f64]) -> Option<f64> {
+    if values.is_empty() {
+        return None;
+    }
+    values.sort_by(f64::total_cmp);
+    let n = values.len();
+    Some(if n % 2 == 1 {
+        values[n / 2]
+    } else {
+        (values[n / 2 - 1] + values[n / 2]) / 2.0
+    })
+}
+
+fn squash(text: &str) -> String {
+    text.chars()
+        .filter(|c| c.is_ascii_alphanumeric())
+        .map(|c| c.to_ascii_lowercase())
+        .collect()
+}
+
+/// [`aggregate`], against the file: each change is validated with its facts,
+/// and what the file rules out is stated before anything the model says.
+#[must_use]
+pub fn aggregate_with(
+    samples: &[Suggestion],
+    requested: usize,
+    facts: Facts<'_>,
+    found: &[Finding],
+) -> Diagnosis {
     let usable = samples.len();
     let mut votes: BTreeMap<String, usize> = BTreeMap::new();
     for s in samples {
@@ -1157,34 +1985,15 @@ pub fn aggregate(samples: &[Suggestion], requested: usize) -> Diagnosis {
         })
         .or_else(|| samples.first());
 
-    let mut merged: BTreeMap<(String, String), Change> = BTreeMap::new();
+    let mut proposals: Vec<Proposal> = Vec::new();
     let mut rejected: Vec<Rejected> = Vec::new();
     let mut seen_rejected: Vec<String> = Vec::new();
+    // Every answer is validated before any is merged, so that how they are
+    // grouped cannot depend on the order they came in.
+    let mut answers: Vec<Vec<Change>> = Vec::new();
     for s in samples {
-        let (changes, drops) = validate(s);
-        for c in changes {
-            match merged.get_mut(&(c.key.clone(), c.direction.clone())) {
-                Some(prev) => {
-                    prev.support += 1;
-                    // Mean of the confidences seen, weighted equally per sample.
-                    prev.confidence = (prev.confidence * (prev.support - 1) as f64 + c.confidence)
-                        / prev.support as f64;
-                    if prev.runtime_script.is_none() {
-                        prev.runtime_script = c.runtime_script;
-                    }
-                    if prev.why.len() < c.why.len() {
-                        prev.why = c.why;
-                    }
-                    if prev.value.is_none() {
-                        prev.value = c.value;
-                        prev.value_text = c.value_text;
-                    }
-                }
-                None => {
-                    merged.insert((c.key.clone(), c.direction.clone()), c);
-                }
-            }
-        }
+        let (changes, drops) = validate_with(s, facts);
+        answers.push(changes);
         for r in drops {
             if !seen_rejected.contains(&r.setting) {
                 seen_rejected.push(r.setting.clone());
@@ -1192,14 +2001,111 @@ pub fn aggregate(samples: &[Suggestion], requested: usize) -> Diagnosis {
             }
         }
     }
-    let mut changes: Vec<Change> = merged.into_values().collect();
-    // Most supported first, then most confident, then the model's own order.
-    changes.sort_by(|a, b| {
-        b.support
-            .cmp(&a.support)
-            .then(b.confidence.total_cmp(&a.confidence))
-            .then_with(|| a.key.cmp(&b.key))
+    // Which ways each setting is asked to move, over all the answers.
+    let mut ways: BTreeMap<String, (bool, bool)> = BTreeMap::new();
+    for c in answers.iter().flatten() {
+        let (up, down) = ways.entry(c.key.clone()).or_default();
+        *up |= c.direction == "up";
+        *down |= c.direction == "down";
+    }
+    // "Set it to 250" beside "raise it to 250" is the same change. Beside both
+    // a raise and a lower it sides with neither, and stays a change of its own.
+    let way_of = |c: &Change| -> String {
+        if c.direction != "set" {
+            return c.direction.clone();
+        }
+        match ways.get(&c.key) {
+            Some((true, false)) => "up".into(),
+            Some((false, true)) => "down".into(),
+            _ => "set".into(),
+        }
+    };
+    for changes in answers {
+        // One answer supports a change once, however often it names it.
+        let mut backed: Vec<usize> = Vec::new();
+        for (place, c) in changes.into_iter().enumerate() {
+            let way = way_of(&c);
+            let at = proposals
+                .iter()
+                .position(|p| p.change.key == c.key && p.change.direction == way);
+            let i = match at {
+                Some(i) => i,
+                None => {
+                    proposals.push(Proposal {
+                        change: Change {
+                            support: 0,
+                            confidence: 0.0,
+                            clamped_from: None,
+                            direction: way,
+                            ..c.clone()
+                        },
+                        values: Vec::new(),
+                        options: Vec::new(),
+                        clamps: Vec::new(),
+                        place: 0,
+                    });
+                    proposals.len() - 1
+                }
+            };
+            if backed.contains(&i) {
+                continue;
+            }
+            backed.push(i);
+            let p = &mut proposals[i];
+            p.change.support += 1;
+            // Mean of the confidences seen, weighted equally per sample.
+            p.change.confidence += (c.confidence - p.change.confidence) / p.change.support as f64;
+            if p.change.why.len() < c.why.len() {
+                p.change.why = c.why;
+            }
+            if let (Some(asked), Some(v)) = (c.clamped_from, c.value) {
+                p.clamps.push((v, asked));
+            }
+            p.values.extend(c.value);
+            p.options.extend(c.value_text);
+            p.place += place;
+        }
+    }
+    for p in &mut proposals {
+        // Samples that agree on the setting rarely agree on the last digit.
+        // The middle value is the one no single sample can drag.
+        if let (Some(v), Some(setting)) = (middle(&mut p.values), pl_orca::find(&p.change.key)) {
+            let v = setting.quantize(v);
+            p.change.value = Some(v);
+            // "Held to a sane range" only when the value shown is one that was.
+            p.change.clamped_from = p
+                .clamps
+                .iter()
+                .find(|(held, _)| (held - v).abs() < setting.step / 2.0)
+                .map(|(_, asked)| *asked);
+            attach_runtime(&mut p.change, &setting, facts);
+        }
+        if let Some(most) = p
+            .options
+            .iter()
+            .max_by_key(|o| p.options.iter().filter(|x| x == o).count())
+        {
+            p.change.value_text = Some(most.clone());
+        }
+        // What the file argues against is said on the change, not hidden: the
+        // finding is conditional on the symptom, and the person can see both.
+        p.change.caution = found
+            .iter()
+            .find(|f| f.rules_out.contains(&p.change.key))
+            .map(|f| f.text.clone());
+    }
+    // Most supported first, then the order the samples gave, then confidence.
+    proposals.sort_by(|a, b| {
+        let mean = |p: &Proposal| p.place as f64 / p.change.support.max(1) as f64;
+        b.change
+            .support
+            .cmp(&a.change.support)
+            .then(mean(a).total_cmp(&mean(b)))
+            .then(b.change.confidence.total_cmp(&a.change.confidence))
+            .then_with(|| a.change.key.cmp(&b.change.key))
+            .then_with(|| a.change.direction.cmp(&b.change.direction))
     });
+    let changes: Vec<Change> = proposals.into_iter().map(|p| p.change).collect();
 
     let mut causes = rep.map(|r| r.causes.clone()).unwrap_or_default();
     // Re-rank the representative's causes by how often the fault name appeared
@@ -1209,10 +2115,28 @@ pub fn aggregate(samples: &[Suggestion], requested: usize) -> Diagnosis {
         if let Some(n) = votes.get(&normalize_fault(&c.fault)) {
             c.confidence = (*n as f64 / usable.max(1) as f64).max(c.confidence * 0.5);
         }
+        let basis = c.basis.trim().to_ascii_lowercase();
+        c.basis = if BASES.contains(&basis.as_str()) {
+            basis
+        } else {
+            String::new()
+        };
     }
 
     let mut cannot: Vec<String> = Vec::new();
     let mut need: Vec<String> = Vec::new();
+    // The file's own verdicts first: they were measured.
+    let mut ruled_out: Vec<RuledOut> = found
+        .iter()
+        .flat_map(|f| {
+            f.rules_out.iter().map(|lever| RuledOut {
+                lever: lever.clone(),
+                because: f.text.clone(),
+                measured: true,
+            })
+        })
+        .collect();
+    let mut checks: Vec<Check> = Vec::new();
     for s in samples {
         for c in &s.cannot_tell_apart {
             if !cannot.iter().any(|x| x.to_lowercase() == c.to_lowercase()) && cannot.len() < 6 {
@@ -1224,7 +2148,53 @@ pub fn aggregate(samples: &[Suggestion], requested: usize) -> Diagnosis {
                 need.push(m.clone());
             }
         }
+        for r in &s.ruled_out {
+            let because = r.because.trim();
+            if because.is_empty() {
+                continue;
+            }
+            // A catalog key where the model used one; its own words otherwise.
+            let lever = pl_orca::find(&r.lever)
+                .map_or_else(|| r.lever.trim().to_string(), |s| s.key.to_string());
+            let known = ruled_out.iter().any(|x| {
+                (!lever.is_empty() && squash(&x.lever) == squash(&lever))
+                    || squash(&x.because) == squash(because)
+            });
+            if !known && ruled_out.len() < 6 {
+                ruled_out.push(RuledOut {
+                    lever,
+                    because: because.to_string(),
+                    measured: false,
+                });
+            }
+        }
+        for c in &s.checks {
+            let action = c.action.trim();
+            if action.is_empty() {
+                continue;
+            }
+            // Two samples describe the same check in slightly different words.
+            let key: String = squash(action).chars().take(20).collect();
+            let known = checks.iter().any(|x| squash(&x.action).starts_with(&key));
+            if !known && checks.len() < 5 {
+                checks.push(Check {
+                    action: action.to_string(),
+                    if_so: c.if_so.trim().to_string(),
+                    if_not: c.if_not.trim().to_string(),
+                    minutes: if c.minutes.is_finite() {
+                        c.minutes.max(0.0)
+                    } else {
+                        0.0
+                    },
+                });
+            }
+        }
     }
+    // Quickest first; a check with no time given goes last.
+    checks.sort_by(|a, b| {
+        let t = |c: &Check| if c.minutes > 0.0 { c.minutes } else { f64::MAX };
+        t(a).total_cmp(&t(b))
+    });
 
     let base = rep
         .map(|r| r.summary.trim().to_string())
@@ -1248,7 +2218,7 @@ pub fn aggregate(samples: &[Suggestion], requested: usize) -> Diagnosis {
                     .collect::<Vec<_>>()
                     .join(", ")
             ),
-            None => format!("[{n} samples, none named a top fault.]"),
+            None => format!("{base}\n\n[{n} samples, none named a top fault.]"),
         },
     };
 
@@ -1259,6 +2229,8 @@ pub fn aggregate(samples: &[Suggestion], requested: usize) -> Diagnosis {
         rejected,
         cannot_tell_apart: cannot,
         measurements_needed: need,
+        ruled_out,
+        checks,
         agreement: Agreement {
             requested,
             usable,
@@ -1307,6 +2279,12 @@ impl<M: pl_printers::Moonraker, L: Llm + ?Sized> Engine<M, L> {
     /// A printer that will not answer is a warning, not a failure: the file may
     /// still be diagnosable from the digest and the photos.
     pub async fn gather(&self, ask: &Ask) -> Result<(Evidence, Vec<String>), Error> {
+        let (study, warnings) = self.examine(ask, &|_| {}).await?;
+        Ok((study.evidence, warnings))
+    }
+
+    /// [`Engine::gather`], keeping what the answer is later checked against.
+    pub async fn examine(&self, ask: &Ask, on: OnStage<'_>) -> Result<(Study, Vec<String>), Error> {
         let printer = match ask.printer.as_deref() {
             Some(name) => Some(
                 self.cfg
@@ -1319,6 +2297,7 @@ impl<M: pl_printers::Moonraker, L: Llm + ?Sized> Engine<M, L> {
             None => None,
         };
 
+        on(Stage::Reading);
         let program = match (&ask.program, &ask.filename, printer) {
             (Some(p), _, _) => Some(p.clone()),
             (None, Some(f), Some(p)) => Some(
@@ -1332,14 +2311,25 @@ impl<M: pl_printers::Moonraker, L: Llm + ?Sized> Engine<M, L> {
             return Err(Error::NoProgram);
         }
 
+        on(Stage::Measuring);
         let ceiling = printer.map(|p| self.cfg.ceiling_for(p));
-        let mut ev = digest(&program, printer, ceiling);
+        let mut study = study(&program, printer, ceiling);
+        let ev = &mut study.evidence;
         ev.image_count = ask.images.len();
         ev.source = ask.source.clone();
         ev.images_delivered = self.cfg.llm.send_images && !ask.images.is_empty();
         ev.notes = ask.notes.clone();
 
         let mut warnings = Vec::new();
+        // Said before anything else: if the file was misread, nothing measured
+        // from it holds.
+        let check = pl_gcode::Check::of(&study.features, &study.slicer.declared);
+        if !check.agrees() {
+            warnings.push(format!(
+                "{MISREAD}: {}. The measured findings are unverified for this file",
+                check.problems().join("; ")
+            ));
+        }
         let skipped = ask.images.len();
         if !self.cfg.llm.send_images && skipped > 0 {
             warnings.push(format!(
@@ -1360,30 +2350,41 @@ impl<M: pl_printers::Moonraker, L: Llm + ?Sized> Engine<M, L> {
                 ));
             }
         }
-        Ok((ev, warnings))
+        Ok((study, warnings))
     }
 
     /// Full run: gather, ask N times, aggregate, validate, report.
     pub async fn diagnose(&self, ask: &Ask) -> Result<Report, Error> {
+        self.diagnose_with(ask, &|_| {}).await
+    }
+
+    /// [`Engine::diagnose`], reporting each [`Stage`] as it is reached.
+    pub async fn diagnose_with(&self, ask: &Ask, on: OnStage<'_>) -> Result<Report, Error> {
         let started = std::time::Instant::now();
-        let (ev, mut warnings) = self.gather(ask).await?;
+        let (study, mut warnings) = self.examine(ask, on).await?;
+        let ev = &study.evidence;
         let body = pl_llm::request(
             &self.cfg.llm,
             &instructions(&self.cfg),
-            &user_text(&ev),
+            &user_text(ev),
             &ask.images
                 .iter()
                 .map(|i| (i.media_type.clone(), i.base64.clone()))
                 .collect::<Vec<_>>(),
             Some(&schema()),
         );
-        let n = self.cfg.llm.samples;
-        let replies = pl_llm::sample(&self.llm, &body, n).await;
+        let n = self.cfg.llm.samples.max(1);
         let mut samples = Vec::new();
         let mut first_err = None;
         let mut parse_fails = 0;
-        for r in replies {
-            match r {
+        // One at a time, on purpose: a single-slot model server queues parallel
+        // requests anyway, and the ones at the back of the queue time out.
+        for i in 0..n {
+            on(Stage::Asking {
+                sample: i + 1,
+                of: n,
+            });
+            match self.llm.complete(&body).await {
                 Ok(text) => match pl_llm::parse_json(&text).and_then(|v| {
                     serde_json::from_value::<Suggestion>(v).map_err(|e| pl_llm::Error::NotJson {
                         detail: e.to_string(),
@@ -1411,6 +2412,7 @@ impl<M: pl_printers::Moonraker, L: Llm + ?Sized> Engine<M, L> {
                 first: first_err.unwrap_or_else(|| "no reply".into()),
             });
         }
+        on(Stage::Checking);
         if parse_fails > 0 {
             warnings.push(format!(
                 "{parse_fails} of {n} samples did not return usable JSON and were dropped"
@@ -1423,7 +2425,7 @@ impl<M: pl_printers::Moonraker, L: Llm + ?Sized> Engine<M, L> {
             );
         }
 
-        let diagnosis = aggregate(&samples, n);
+        let diagnosis = aggregate_with(&samples, n, study.facts(), &ev.findings);
         let recommended_tests = recommend_tests(&diagnosis.causes);
         // "Disagreed" means the samples did not all name the same top fault —
         // including the exact 50/50 split, which a `fraction < 0.5` test would
@@ -1432,10 +2434,16 @@ impl<M: pl_printers::Moonraker, L: Llm + ?Sized> Engine<M, L> {
         distinct.sort_unstable();
         distinct.dedup();
         if distinct.len() > 1 {
+            let named: Vec<String> = diagnosis
+                .agreement
+                .per_sample
+                .iter()
+                .map(|f| f.replace('_', " "))
+                .collect();
             warnings.push(format!(
-                "the samples disagreed about the fault ({}): {}; the changes below are                  the intersection of those opinions, and the ranked test prints are how                  to settle it",
-                diagnosis.agreement.usable,
-                diagnosis.agreement.per_sample.join(", ")
+                "{DISAGREED}: {}. The changes are everything they suggested, the most \
+                 supported first, and the test print is how to settle it",
+                named.join(", ")
             ));
         }
 
@@ -1446,7 +2454,7 @@ impl<M: pl_printers::Moonraker, L: Llm + ?Sized> Engine<M, L> {
             model: self.llm.model().to_string(),
             printer: ask.printer.clone(),
             file: ask.filename.clone(),
-            evidence: serde_json::to_value(&ev).unwrap_or(Value::Null),
+            evidence: serde_json::to_value(ev).unwrap_or(Value::Null),
             diagnosis,
             recommended_tests,
             warnings,
@@ -1471,6 +2479,50 @@ impl Report {
         v
     }
 
+    /// Rebuild a report from the line [`Report::record`] wrote, so a run can be
+    /// opened again later exactly as it was shown.
+    #[must_use]
+    pub fn from_record(rec: &Value) -> Option<Self> {
+        let text = |key: &str| rec.get(key).and_then(Value::as_str).map(str::to_string);
+        Some(Self {
+            id: text("id")?,
+            created_at: text("at").or_else(|| text("created_at"))?,
+            model_seconds: rec
+                .get("model_seconds")
+                .and_then(Value::as_f64)
+                .unwrap_or(0.0),
+            model: text("model").unwrap_or_default(),
+            printer: text("printer"),
+            file: text("file"),
+            evidence: rec.get("evidence").cloned().unwrap_or(Value::Null),
+            diagnosis: serde_json::from_value(rec.get("diagnosis")?.clone()).ok()?,
+            recommended_tests: rec
+                .get("recommended_tests")
+                .and_then(Value::as_array)
+                .cloned()
+                .unwrap_or_default(),
+            warnings: rec
+                .get("warnings")
+                .and_then(Value::as_array)
+                .map(|a| {
+                    a.iter()
+                        .filter_map(Value::as_str)
+                        .map(str::to_string)
+                        .collect()
+                })
+                .unwrap_or_default(),
+        })
+    }
+
+    /// What the file showed, as the evidence recorded it.
+    fn findings(&self) -> Vec<Finding> {
+        self.evidence
+            .get("findings")
+            .cloned()
+            .and_then(|v| serde_json::from_value(v).ok())
+            .unwrap_or_default()
+    }
+
     /// What to change, in the order to change it, as plain text a human can act
     /// on from a phone in front of a machine.
     #[must_use]
@@ -1491,14 +2543,31 @@ impl Report {
         out.push_str(self.diagnosis.summary.trim());
         out.push_str("\n\n");
 
+        let found = self.findings();
+        if !found.is_empty() {
+            out.push_str("## What the file shows (measured)\n");
+            for f in &found {
+                out.push_str(&format!("- {} {}\n", f.text, f.means));
+                if let Some(advice) = &f.advice {
+                    out.push_str(&format!("    do: {advice}\n"));
+                }
+            }
+            out.push('\n');
+        }
+
         if !self.diagnosis.causes.is_empty() {
             out.push_str("## Causes\n");
             for (i, c) in self.diagnosis.causes.iter().take(5).enumerate() {
                 out.push_str(&format!(
-                    "{}. {} (p={:.2}){}\n",
+                    "{}. {} (p={:.2}{}){}\n",
                     i + 1,
                     c.fault,
                     c.confidence,
+                    if c.basis.is_empty() {
+                        String::new()
+                    } else {
+                        format!(", from {}", basis_words(&c.basis))
+                    },
                     c.evidence
                         .as_deref()
                         .map(|e| format!(" — {e}"))
@@ -1512,7 +2581,7 @@ impl Report {
             out.push_str("## Change in OrcaSlicer — one at a time, in this order\n");
             for (i, c) in self.diagnosis.changes.iter().enumerate() {
                 out.push_str(&format!(
-                    "\n{}. {key}{unit}  [{path}]\n   {from} -> {to}   ({why})\n",
+                    "\n{}. {key}{unit}  [{path}]\n   {from}-> {to}   ({why})\n",
                     i + 1,
                     key = c.label,
                     unit = if c.unit.is_empty() {
@@ -1537,18 +2606,74 @@ impl Report {
                         &c.why
                     },
                 ));
+                if c.current.is_some() && c.current_from.as_deref() == Some("model") {
+                    out.push_str(
+                        "   NOTE: the 'now' value is the model's, not read from the file\n",
+                    );
+                }
                 if let Some(raw) = c.clamped_from {
                     out.push_str(&format!(
                         "   NOTE: clamped from {raw} — outside the sane envelope for this setting\n"
                     ));
                 }
-                if let Some(script) = &c.runtime_script {
-                    out.push_str(&format!("   test now, no re-slice:  {script}\n"));
+                if let Some(caution) = &c.caution {
+                    out.push_str(&format!(
+                        "   CAUTION: the file argues against this: {caution}\n"
+                    ));
+                }
+                match (&c.runtime_script, &c.runtime_note) {
+                    (Some(script), note) => {
+                        out.push_str(&format!("   test now, no re-slice:  {script}\n"));
+                        if let Some(note) = note {
+                            out.push_str(&format!("      ({note})\n"));
+                        }
+                    }
+                    (None, Some(note)) => out.push_str(&format!("   no runtime test: {note}\n")),
+                    (None, None) => {}
                 }
                 out.push_str(&format!(
                     "   scope: {} · supported by {} sample(s) · confidence {:.2}\n",
                     c.scope_note, c.support, c.confidence
                 ));
+            }
+            out.push('\n');
+        }
+
+        if !self.diagnosis.ruled_out.is_empty() {
+            out.push_str("## Ruled out\n");
+            for r in &self.diagnosis.ruled_out {
+                out.push_str(&format!(
+                    "- {}{} ({})\n",
+                    if r.lever.is_empty() {
+                        String::new()
+                    } else {
+                        format!("{}: ", r.lever)
+                    },
+                    r.because,
+                    if r.measured {
+                        "measured from the file"
+                    } else {
+                        "the model's reading"
+                    }
+                ));
+            }
+            out.push('\n');
+        }
+
+        if !self.diagnosis.checks.is_empty() {
+            out.push_str("## Check before printing\n");
+            for c in &self.diagnosis.checks {
+                out.push_str(&format!("- {}", c.action));
+                if c.minutes > 0.0 {
+                    out.push_str(&format!(" ({:.0} min)", c.minutes.max(1.0)));
+                }
+                out.push('\n');
+                if !c.if_so.is_empty() {
+                    out.push_str(&format!("    if so: {}\n", c.if_so));
+                }
+                if !c.if_not.is_empty() {
+                    out.push_str(&format!("    if not: {}\n", c.if_not));
+                }
             }
             out.push('\n');
         }
@@ -1578,9 +2703,13 @@ impl Report {
             out.push_str("## To confirm: print the cheapest test that separates them\n");
             for t in &self.recommended_tests {
                 out.push_str(&format!(
-                    "- {} measures {} in {:.0} min — {}\n",
+                    "- {} ({}) measures {} in {:.0} min: {}\n",
+                    t["name"].as_str().unwrap_or("test print"),
                     t["id"].as_str().unwrap_or("?"),
-                    t["metric"].as_str().unwrap_or("?"),
+                    t["measures"]
+                        .as_str()
+                        .or_else(|| t["metric"].as_str())
+                        .unwrap_or("?"),
                     t["minutes"].as_f64().unwrap_or(0.0),
                     t["why"].as_str().unwrap_or("")
                 ));
@@ -1642,7 +2771,7 @@ impl Report {
                 .iter()
                 .map(|c| {
                     json!({
-                        "key": c.key,
+                        "key": c.config_key.as_deref().unwrap_or(&c.key),
                         "value": c.value.map_or_else(
                             || c.value_text.clone().map(Value::from).unwrap_or(Value::Null),
                             Value::from,
@@ -1682,6 +2811,19 @@ impl Report {
             "recommended_tests": self.recommended_tests,
             "warnings": self.warnings,
         })
+    }
+}
+
+/// Where a cause's evidence came from, in words.
+#[must_use]
+pub fn basis_words(basis: &str) -> &'static str {
+    match basis {
+        "file" => "the file's numbers",
+        "printer" => "the printer's own state",
+        "photo" => "the photo",
+        "notes" => "what the operator wrote",
+        "prior" => "general experience, not this evidence",
+        _ => "an unstated source",
     }
 }
 
@@ -1816,6 +2958,7 @@ mod tests {
                 evidence: Some("flow digest".into()),
                 metric: String::new(),
                 prediction: None,
+                ..Default::default()
             }],
             changes: vec![RawChange {
                 setting: "filament_flow_ratio".into(),
@@ -1828,6 +2971,7 @@ mod tests {
             }],
             cannot_tell_apart: vec![],
             measurements_needed: vec!["line width, mm".into()],
+            ..Default::default()
         }
     }
 
@@ -1957,6 +3101,7 @@ mod tests {
             }],
             cannot_tell_apart: vec![],
             measurements_needed: vec![],
+            ..Default::default()
         };
         let (changes, rejected) = validate(&s);
         assert!(changes.is_empty());
@@ -1979,6 +3124,7 @@ mod tests {
             }],
             cannot_tell_apart: vec![],
             measurements_needed: vec![],
+            ..Default::default()
         };
         let (changes, rejected) = validate(&s);
         assert!(rejected.is_empty());
@@ -2002,6 +3148,7 @@ mod tests {
             }],
             cannot_tell_apart: vec![],
             measurements_needed: vec![],
+            ..Default::default()
         };
         let (changes, rejected) = validate(&s);
         assert!(changes.is_empty());
@@ -2081,6 +3228,7 @@ mod tests {
             evidence: Some("flow digest".into()),
             metric: metric.into(),
             prediction: Some(prediction),
+            ..Default::default()
         }
     }
 
@@ -2102,7 +3250,11 @@ mod tests {
             2,
             "the strip separates exactly the pair that disagreed"
         );
-        assert!(tests[0]["why"].as_str().unwrap().contains("0.14"));
+        let why = tests[0]["why"].as_str().unwrap();
+        assert!(why.contains("a line width 0.14 mm apart"), "{why}");
+        assert!(why.contains("one 3-minute print"), "{why}");
+        assert_eq!(tests[0]["name"], "Line width strip");
+        assert_eq!(tests[0]["measures"], "line width, mm");
         assert_eq!(
             tests[0]["generate"],
             "printlab sweep line-width --out line_width_strip@1.gcode"
@@ -2126,6 +3278,29 @@ mod tests {
     }
 
     #[test]
+    fn a_test_is_described_in_words_a_person_reads() {
+        assert_eq!(trim_number(50.0), "50");
+        assert_eq!(trim_number(0.14), "0.14");
+        assert_eq!(trim_number(0.0004), "0");
+        assert_eq!(trim_number(1.25), "1.25");
+        assert_eq!(test_name("retraction_tower@1"), "Retraction tower");
+        assert_eq!(test_name(""), "");
+        assert_eq!(
+            metric_words("string_area_mm2"),
+            ("string area".into(), "mm²")
+        );
+        assert_eq!(metric_words("gloss_units"), ("gloss units".into(), ""));
+        let tests = recommend_tests(&[
+            cause("stringing", 0.6, "string_area_mm2", 40.0),
+            cause("wet_filament", 0.4, "string_area_mm2", 90.0),
+        ]);
+        assert_eq!(tests[0]["name"], "Retraction tower");
+        let why = tests[0]["why"].as_str().unwrap();
+        assert!(why.contains("a string area 50 mm² apart"), "{why}");
+        assert!(!why.contains("50.000"), "{why}");
+    }
+
+    #[test]
     fn a_cause_with_no_prediction_gets_no_test_and_says_why() {
         assert!(recommend_tests(&[cause("vibes", 0.9, "", 0.0)]).is_empty());
         assert!(hypotheses(&[cause("vibes", 0.9, "", 0.0)]).is_empty());
@@ -2136,6 +3311,7 @@ mod tests {
                 changes: vec![],
                 cannot_tell_apart: vec![],
                 measurements_needed: vec![],
+                ..Default::default()
             }],
             1,
         );
@@ -2285,5 +3461,672 @@ mod tests {
         let img = Image::from_bytes("a.jpg", "image/jpeg", b"hello");
         assert_eq!(img.base64, "aGVsbG8=");
         assert!(img.approx_bytes() <= 5 + 3);
+    }
+
+    fn change(setting: &str, value: Value) -> RawChange {
+        RawChange {
+            setting: setting.into(),
+            direction: Some("set".into()),
+            value: Some(value),
+            why: Some("because".into()),
+            confidence: Some(0.6),
+            ..Default::default()
+        }
+    }
+
+    fn asking(changes: Vec<RawChange>) -> Suggestion {
+        Suggestion {
+            summary: "The nozzle oozed on every move.".into(),
+            causes: vec![cause("stringing", 0.6, "", 0.0)],
+            changes,
+            ..Default::default()
+        }
+    }
+
+    fn named<'a>(changes: &'a [Change], key: &str) -> &'a Change {
+        changes
+            .iter()
+            .find(|c| c.key == key)
+            .unwrap_or_else(|| panic!("no change to {key}"))
+    }
+
+    #[test]
+    fn the_value_in_force_comes_from_the_file_not_from_the_model() {
+        let study = study(&crate::fixtures::plate(), None, None);
+        let mut hot = change("nozzle_temperature", json!(260));
+        hot.current = Some(json!(240)); // a confident guess
+        hot.direction = Some("up".into()); // and the wrong way
+        let s = asking(vec![
+            hot.clone(),
+            change("filament_max_volumetric_speed", json!(65)),
+            change("sparse_infill_pattern", json!("Gyroid")),
+            change("reduce_crossing_wall", json!(true)),
+            change("layer_height", json!(0.16)),
+        ]);
+        let (changes, rejected) = validate_with(&s, study.facts());
+        let temp = named(&changes, "nozzle_temperature");
+        assert_eq!(temp.current.as_deref(), Some("280"));
+        assert_eq!(temp.current_from.as_deref(), Some("file"));
+        assert_eq!(
+            temp.direction, "down",
+            "280 to 260 is down, whatever the model said"
+        );
+        let infill = named(&changes, "sparse_infill_pattern");
+        assert_eq!(infill.value_text.as_deref(), Some("gyroid"));
+        assert_eq!(infill.current.as_deref(), Some("lightning"));
+        let avoid = named(&changes, "reduce_crossing_wall");
+        assert_eq!(avoid.value_text.as_deref(), Some("on"));
+        assert_eq!(avoid.current.as_deref(), Some("off"));
+        // The file does not state a layer height: no "now", rather than a guess.
+        assert_eq!(named(&changes, "layer_height").current, None);
+        assert_eq!(named(&changes, "layer_height").current_from, None);
+        assert_eq!(rejected.len(), 1, "{rejected:?}");
+        assert_eq!(rejected[0].setting, "filament_max_volumetric_speed");
+        assert!(
+            rejected[0].reason.contains("already 65 mm³/s"),
+            "{}",
+            rejected[0].reason
+        );
+
+        // With no file to read, the model's claim is kept and marked as its own.
+        let (bare, _) = validate(&asking(vec![hot]));
+        assert_eq!(bare[0].current.as_deref(), Some("240"));
+        assert_eq!(bare[0].current_from.as_deref(), Some("model"));
+        assert_eq!(bare[0].direction, "up");
+    }
+
+    #[test]
+    fn a_runtime_line_is_offered_only_where_it_would_last() {
+        let study = study(&crate::fixtures::plate(), None, None);
+        let s = asking(vec![
+            change("pressure_advance", json!(0.03)),
+            change("default_acceleration", json!(6000)),
+            change("retraction_length", json!(0.8)),
+            change("outer_wall_speed", json!(100)),
+        ]);
+        let (changes, _) = validate_with(&s, study.facts());
+        // Set once, at the start: a typed value outlives it.
+        assert_eq!(
+            named(&changes, "pressure_advance")
+                .runtime_script
+                .as_deref(),
+            Some("SET_PRESSURE_ADVANCE ADVANCE=0.0300")
+        );
+        // Set for every object on every layer: a typed value is gone at once.
+        let accel = named(&changes, "default_acceleration");
+        assert_eq!(accel.runtime_script, None);
+        assert!(
+            accel
+                .runtime_note
+                .as_deref()
+                .unwrap()
+                .contains("sets this itself 24 times"),
+            "{:?}",
+            accel.runtime_note
+        );
+        // Retraction is in the moves themselves; SET_RETRACTION reaches nothing.
+        let retract = named(&changes, "retraction_length");
+        assert_eq!(retract.runtime_script, None);
+        assert!(retract
+            .runtime_note
+            .as_deref()
+            .unwrap()
+            .contains("SET_RETRACTION changes nothing"));
+        // A cap on every move is offered, and called what it is.
+        let wall = named(&changes, "outer_wall_speed");
+        assert_eq!(
+            wall.runtime_script.as_deref(),
+            Some("SET_VELOCITY_LIMIT VELOCITY=100.0")
+        );
+        assert!(wall.runtime_note.as_deref().unwrap().contains("every move"));
+        // With no file to check against, every line is offered as before.
+        let (bare, _) = validate(&s);
+        assert!(bare.iter().all(|c| c.runtime_script.is_some()));
+    }
+
+    #[test]
+    fn several_samples_meet_at_the_middle_value() {
+        let study = study(&crate::fixtures::plate(), None, None);
+        let samples: Vec<Suggestion> = [255, 260, 272]
+            .iter()
+            .map(|t| asking(vec![change("nozzle_temperature", json!(t))]))
+            .collect();
+        let d = aggregate_with(&samples, 3, study.facts(), &study.evidence.findings);
+        assert_eq!(d.changes.len(), 1);
+        assert_eq!(
+            d.changes[0].value,
+            Some(260.0),
+            "one eager sample does not move it"
+        );
+        assert_eq!(d.changes[0].support, 3);
+        assert_eq!(d.changes[0].current.as_deref(), Some("280"));
+        assert_eq!(d.changes[0].runtime_script.as_deref(), Some("M104 S260"));
+    }
+
+    #[test]
+    fn what_the_file_rules_out_is_said_first_and_shown_on_the_change() {
+        let study = study(&crate::fixtures::plate(), None, None);
+        let found = &study.evidence.findings;
+        assert!(
+            found.iter().any(|f| f.id == "retraction_in_full"),
+            "{found:?}"
+        );
+        let mut s = asking(vec![change("retraction_length", json!(1.6))]);
+        s.ruled_out = vec![
+            RuledOut {
+                lever: "Retraction length".into(),
+                because: "it was applied on every trip".into(),
+                measured: false,
+            },
+            RuledOut {
+                lever: "z_hop".into(),
+                because: "the hop was 0.4 mm on those trips".into(),
+                measured: false,
+            },
+            RuledOut {
+                lever: "nothing".into(),
+                because: "  ".into(),
+                measured: false,
+            },
+        ];
+        let d = aggregate_with(&[s], 1, study.facts(), found);
+        assert_eq!(d.ruled_out.len(), 2, "{:?}", d.ruled_out);
+        assert_eq!(d.ruled_out[0].lever, "retraction_length");
+        assert!(d.ruled_out[0].measured, "the file's verdict comes first");
+        assert!(d.ruled_out[0].because.contains("1.2 mm"));
+        assert_eq!(d.ruled_out[1].lever, "z_hop");
+        assert!(!d.ruled_out[1].measured);
+        // The change is still shown; the person decides, knowing what the file says.
+        assert!(d.changes[0]
+            .caution
+            .as_deref()
+            .unwrap()
+            .contains("retracted, by 1.2 mm at the least"));
+
+        let report = Report {
+            id: "diag-ruled".into(),
+            created_at: now_utc(),
+            model_seconds: 1.0,
+            model: "m".into(),
+            printer: None,
+            file: None,
+            evidence: serde_json::to_value(&study.evidence).unwrap(),
+            recommended_tests: vec![],
+            diagnosis: d,
+            warnings: vec![],
+        };
+        let text = report.summary_text();
+        assert!(
+            text.contains("CAUTION: the file argues against this"),
+            "{text}"
+        );
+        assert!(text.contains("## Ruled out"), "{text}");
+        assert!(text.contains("(measured from the file)"), "{text}");
+        assert!(text.contains("(the model's reading)"), "{text}");
+        assert!(
+            text.contains("no runtime test: this file retracts"),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn checks_are_read_leniently_merged_and_the_quickest_comes_first() {
+        let a: Suggestion = serde_json::from_value(json!({
+            "summary": "It may be damp.", "causes": [], "changes": [],
+            "checks": [
+                {"action": "Dry the spool at 80 C for 4 h and weigh it before and after",
+                 "if_so": "it lost water", "if_not": "it was dry", "minutes": 240},
+                {"action": "Purge 50 mm in the air at 280 C: M83, then G1 E50 F300",
+                 "if_so": "popping or steam means damp", "if_not": "dry enough", "minutes": 2},
+                "Look at the face opposite the text"
+            ],
+            "ruled_out": ["retraction is already full"]
+        }))
+        .unwrap();
+        assert_eq!(a.checks.len(), 3, "a bare sentence is still a check");
+        assert_eq!(a.checks[2].action, "Look at the face opposite the text");
+        assert_eq!(a.ruled_out[0].because, "retraction is already full");
+        let mut b = a.clone();
+        b.checks[1].action = "Purge 50 mm in the air at 280 C and watch the strand".into();
+        let d = aggregate(&[a, b], 2);
+        assert_eq!(
+            d.checks.len(),
+            3,
+            "the same purge, worded twice, is one check: {:?}",
+            d.checks
+        );
+        assert!(
+            d.checks[0].action.starts_with("Purge"),
+            "two minutes comes before four hours"
+        );
+        assert_eq!(d.checks[0].minutes, 2.0);
+        assert!(
+            d.checks[2].action.starts_with("Look"),
+            "no time given: last"
+        );
+        assert_eq!(d.ruled_out.len(), 1);
+        assert_eq!(d.ruled_out[0].lever, "");
+    }
+
+    #[test]
+    fn a_job_from_the_history_route_keeps_its_times_and_durations() {
+        // The page sends back the job exactly as the history route returned it.
+        let src: PrintSource = serde_json::from_value(json!({
+            "job_id": "0001A2", "filename": "cats.gcode", "status": "cancelled", "exists": true,
+            "start_time": 1_766_000_000.0, "end_time": 0.0,
+            "print_duration": 1630.0, "total_duration": 1900.0,
+            "filament_mm": 5867.8, "layer_height": 0.2, "first_layer_height": 0.2,
+            "layer_count": 80.0, "object_height": 15.0, "message": null
+        }))
+        .unwrap();
+        assert_eq!(src.print_duration_s, 1630.0);
+        assert_eq!(src.total_duration_s, 1900.0);
+        assert_eq!(src.started_at, Some(1_766_000_000.0));
+        assert_eq!(src.ended_at, None, "zero means still running, not 1970");
+        assert_eq!(src.layer_height_mm, 0.2);
+        let said = src.describe();
+        assert!(said.contains("printed for 27 min"), "{said}");
+        assert!(said.contains("0.20 mm layers"), "{said}");
+        // And the shape the service itself writes still reads.
+        let own: PrintSource = serde_json::from_value(serde_json::to_value(&src).unwrap()).unwrap();
+        assert_eq!(own, src);
+    }
+
+    #[test]
+    fn a_report_reopened_from_its_record_says_the_same_thing() {
+        let study = study(&crate::fixtures::plate(), None, None);
+        let d = aggregate_with(
+            &[asking(vec![change("nozzle_temperature", json!(260))])],
+            1,
+            study.facts(),
+            &study.evidence.findings,
+        );
+        let report = Report {
+            id: "diag-20261221T183012Z-004".into(),
+            created_at: now_utc(),
+            model_seconds: 12.5,
+            model: "qwen-vl".into(),
+            printer: Some("voron".into()),
+            file: Some("plate.gcode".into()),
+            evidence: serde_json::to_value(&study.evidence).unwrap(),
+            recommended_tests: recommend_tests(&d.causes),
+            diagnosis: d,
+            warnings: vec!["one sample".into()],
+        };
+        let line = report.record(&[]).to_string();
+        let again = Report::from_record(&serde_json::from_str(&line).unwrap())
+            .expect("a record is a report");
+        assert_eq!(again.diagnosis, report.diagnosis);
+        assert_eq!(again.summary_text(), report.summary_text());
+        let text = again.summary_text();
+        assert!(text.contains("## What the file shows (measured)"), "{text}");
+        assert!(text.contains("280 -> 260"), "{text}");
+
+        // A record from before these fields existed still opens.
+        let old = json!({
+            "id": "diag-old", "at": "2026-12-01T00:00:00Z", "model": "m",
+            "diagnosis": {
+                "summary": "s", "causes": [], "changes": [], "rejected": [],
+                "cannot_tell_apart": [], "measurements_needed": [],
+                "agreement": {"requested": 1, "usable": 1, "primary": null,
+                              "votes": 0, "fraction": 0.0, "per_sample": []}
+            }
+        });
+        assert!(Report::from_record(&old).is_some());
+        assert!(Report::from_record(&json!({"id": "x"})).is_none());
+    }
+
+    #[test]
+    fn the_prompt_states_the_settings_in_force_and_what_the_file_shows() {
+        let study = study(&crate::fixtures::plate(), None, None);
+        let user = user_text(&study.evidence);
+        assert!(user.contains("nozzle_temperature = 280 °C"), "{user}");
+        assert!(user.contains("sparse_infill_pattern = lightning"));
+        assert!(user.contains("use them as `current`"));
+        assert!(user.contains("[HIGH] At z 2.4 mm"), "{user}");
+        assert!(user.contains("(RULES OUT: retraction_length)"), "{user}");
+        assert!(user.contains("not a setting: Arrange the parts"), "{user}");
+
+        let text = instructions(&config(3));
+        assert!(text.contains("METHOD") && text.contains("M12."));
+        for field in ["`ruled_out`", "`checks`", "`causes[].basis`"] {
+            assert!(text.contains(field), "{field} is not explained");
+        }
+
+        // A file with no settings block says so, rather than leave a guess open.
+        let bare = digest("G1 X1 F600", Some(&printer()), Some((21.0, true)));
+        assert!(bare.sliced_with.is_none());
+        assert!(user_text(&bare).contains("the current value of every setting is UNKNOWN"));
+    }
+
+    #[test]
+    fn the_whole_prompt_fits_a_small_models_context() {
+        let study = study(
+            &crate::fixtures::plate(),
+            Some(&printer()),
+            Some((21.0, true)),
+        );
+        let total = instructions(&config(3)).len() + user_text(&study.evidence).len();
+        assert!(
+            total < 36_000,
+            "{total} bytes of prompt before a single photo: trim something"
+        );
+    }
+
+    #[test]
+    fn the_stage_names_are_what_a_page_can_switch_on() {
+        assert_eq!(
+            serde_json::to_value(Stage::Asking { sample: 2, of: 3 }).unwrap(),
+            json!({"stage": "asking", "sample": 2, "of": 3})
+        );
+        assert_eq!(
+            serde_json::to_value(Stage::Reading).unwrap(),
+            json!({"stage": "reading"})
+        );
+    }
+
+    /// A fleet with nobody in it: a program handed over directly needs none.
+    #[derive(Clone)]
+    struct NoPrinter;
+
+    impl pl_printers::Moonraker for NoPrinter {
+        async fn post_json(
+            &self,
+            p: &Printer,
+            _path: &str,
+            _body: &Value,
+        ) -> Result<Value, pl_printers::Error> {
+            Err(gone(p))
+        }
+
+        async fn get_json(&self, p: &Printer, _path: &str) -> Result<Value, pl_printers::Error> {
+            Err(gone(p))
+        }
+
+        async fn get_bytes(
+            &self,
+            p: &Printer,
+            _path: &str,
+            _max: usize,
+        ) -> Result<Vec<u8>, pl_printers::Error> {
+            Err(gone(p))
+        }
+    }
+
+    fn gone(p: &Printer) -> pl_printers::Error {
+        pl_printers::Error::Offline {
+            printer: p.name.clone(),
+            url: p.url.clone(),
+            reason: "no printer in this test".into(),
+        }
+    }
+
+    #[tokio::test]
+    async fn a_run_reports_its_stages_and_checks_the_answer_against_the_file() {
+        let answer = json!({
+            "summary": "It ran too hot and too fast. Lower the temperature first.",
+            "causes": [{"fault": "stringing", "param": "nozzle_temperature", "confidence": 0.7,
+                        "evidence": "280 C is the top of the profile's range", "basis": "file",
+                        "metric": "", "prediction": 0}],
+            "changes": [
+                {"setting": "nozzle_temperature", "direction": "down", "value": 260,
+                 "current": 280, "why": "top of the range", "confidence": 0.7, "order": 1},
+                {"setting": "retraction_length", "direction": "up", "value": 1.6,
+                 "current": 1.2, "why": "strings between the parts", "confidence": 0.3, "order": 2}
+            ],
+            "ruled_out": [],
+            "checks": [{"action": "Purge 50 mm in the air at 280 C", "if_so": "damp",
+                        "if_not": "dry", "minutes": 2}],
+            "cannot_tell_apart": [], "measurements_needed": []
+        })
+        .to_string();
+        let llm = pl_llm::Scripted::answering(vec![answer]);
+        let mut cfg = config(2);
+        cfg.printers.clear();
+        let engine = Engine {
+            cfg,
+            moonraker: NoPrinter,
+            llm: &llm,
+        };
+        let seen = std::sync::Mutex::new(Vec::new());
+        let report = engine
+            .diagnose_with(
+                &Ask {
+                    program: Some(crate::fixtures::plate()),
+                    ..Default::default()
+                },
+                &|stage| seen.lock().unwrap().push(stage),
+            )
+            .await
+            .expect("a pasted program needs no printer");
+        assert_eq!(
+            *seen.lock().unwrap(),
+            vec![
+                Stage::Reading,
+                Stage::Measuring,
+                Stage::Asking { sample: 1, of: 2 },
+                Stage::Asking { sample: 2, of: 2 },
+                Stage::Checking,
+            ]
+        );
+
+        let d = &report.diagnosis;
+        assert_eq!(d.changes[0].key, "nozzle_temperature");
+        assert_eq!(d.changes[0].current_from.as_deref(), Some("file"));
+        assert_eq!(d.changes[0].support, 2);
+        assert!(
+            d.changes[1].caution.is_some(),
+            "the file argues against more retraction, and the change says so"
+        );
+        assert!(d.ruled_out[0].measured);
+        assert_eq!(d.checks.len(), 1, "the same check from both samples");
+        assert_eq!(d.causes[0].basis, "file");
+        assert!(report.evidence["findings"].as_array().unwrap().len() >= 4);
+        assert_eq!(report.evidence["sliced_with"]["filament_type"], "ASA");
+
+        // The model was shown the findings and the settings, never the program.
+        let sent = llm.requests();
+        assert_eq!(sent.len(), 2);
+        let user = sent[0]["input"][0]["content"][0]["text"].as_str().unwrap();
+        assert!(user.contains("limits nothing"), "{user}");
+        assert!(user.contains("nozzle_temperature = 280 °C"));
+        assert!(!user.contains("EXCLUDE_OBJECT_START"));
+    }
+
+    fn asks(changes: Vec<RawChange>) -> Suggestion {
+        Suggestion {
+            changes,
+            ..suggestion("stringing")
+        }
+    }
+
+    fn raw(setting: &str, direction: &str, value: f64) -> RawChange {
+        RawChange {
+            setting: setting.into(),
+            direction: Some(direction.into()),
+            value: Some(json!(value)),
+            current: None,
+            why: Some("because".into()),
+            confidence: Some(0.6),
+            order: None,
+        }
+    }
+
+    #[test]
+    fn one_answer_backs_a_change_once_and_set_goes_with_a_direction() {
+        // One answer naming the same setting twice is one vote, not two.
+        let twice = asks(vec![
+            raw("outer_wall_speed", "down", 100.0),
+            raw("outer_wall_speed", "down", 80.0),
+        ]);
+        let d = aggregate(&[twice], 1);
+        assert_eq!(d.changes.len(), 1, "{:?}", d.changes);
+        assert_eq!(d.changes[0].support, 1);
+        // "Raise it to 250" and "set it to 250" are the same change.
+        let up = asks(vec![raw("nozzle_temperature", "up", 250.0)]);
+        let set = asks(vec![raw("nozzle_temperature", "set", 250.0)]);
+        let d = aggregate(&[up, set], 2);
+        assert_eq!(d.changes.len(), 1, "{:?}", d.changes);
+        assert_eq!(d.changes[0].support, 2);
+        assert_eq!(d.changes[0].direction, "up");
+        // Up and down are two answers that disagree, and stay two.
+        let up = asks(vec![raw("nozzle_temperature", "up", 260.0)]);
+        let down = asks(vec![raw("nozzle_temperature", "down", 230.0)]);
+        assert_eq!(aggregate(&[up.clone(), down.clone()], 2).changes.len(), 2);
+        // A "set" beside both sides with neither, whichever answer came first.
+        let set = asks(vec![raw("nozzle_temperature", "set", 250.0)]);
+        let shape = |answers: &[Suggestion]| -> Vec<(String, usize, Option<f64>)> {
+            aggregate(answers, 3)
+                .changes
+                .iter()
+                .map(|c| (c.direction.clone(), c.support, c.value))
+                .collect()
+        };
+        let one_order = shape(&[up.clone(), down.clone(), set.clone()]);
+        assert_eq!(
+            one_order,
+            vec![
+                ("down".to_string(), 1, Some(230.0)),
+                ("set".to_string(), 1, Some(250.0)),
+                ("up".to_string(), 1, Some(260.0)),
+            ]
+        );
+        assert_eq!(shape(&[down.clone(), up.clone(), set.clone()]), one_order);
+        assert_eq!(shape(&[set.clone(), up.clone(), down]), one_order);
+        // And a "set" that came first still joins the one direction there is.
+        let joined = shape(&[set, up]);
+        assert_eq!(joined, vec![("up".to_string(), 2, Some(255.0))]);
+    }
+
+    #[test]
+    fn held_to_the_range_only_when_the_value_shown_was() {
+        // 400 is held to 320; the middle of 320, 260 and 255 is 260, which
+        // nobody asked to be held anywhere.
+        let samples: Vec<Suggestion> = [400.0, 260.0, 255.0]
+            .iter()
+            .map(|v| asks(vec![raw("nozzle_temperature", "down", *v)]))
+            .collect();
+        let d = aggregate(&samples, 3);
+        assert_eq!(d.changes[0].value, Some(260.0));
+        assert_eq!(d.changes[0].clamped_from, None);
+        let held: Vec<Suggestion> = [400.0, 380.0, 255.0]
+            .iter()
+            .map(|v| asks(vec![raw("nozzle_temperature", "down", *v)]))
+            .collect();
+        let d = aggregate(&held, 3);
+        assert_eq!(d.changes[0].value, Some(320.0));
+        assert!(d.changes[0].clamped_from.is_some());
+    }
+
+    #[test]
+    fn a_value_held_to_the_range_never_turns_the_change_around() {
+        // The file is already above the range; the model asks for more still.
+        let program = "M83\n;LAYER_CHANGE\n;Z:0.2\nG1 X10 E1 F600\n; CONFIG_BLOCK_START\n; travel_speed = 700\n; CONFIG_BLOCK_END\n";
+        let st = study(program, None, None);
+        let (changes, rejected) =
+            validate_with(&asks(vec![raw("travel_speed", "up", 800.0)]), st.facts());
+        assert!(changes.is_empty(), "shown as 700 -> 600, down: {changes:?}");
+        assert!(rejected[0].reason.contains("outside the"), "{rejected:?}");
+        // Inside the range, the same file takes a change down as it is.
+        let (changes, _) =
+            validate_with(&asks(vec![raw("travel_speed", "down", 500.0)]), st.facts());
+        assert_eq!(changes[0].direction, "down");
+    }
+
+    #[test]
+    fn m204_counts_as_setting_acceleration_and_the_heater_off_does_not_count() {
+        // Acceleration set per feature with M204: a typed SET_VELOCITY_LIMIT
+        // is gone at the next feature.
+        let mut accel = String::from("M83\n;LAYER_CHANGE\n;Z:0.2\n");
+        for i in 0..6 {
+            accel.push_str(&format!(
+                "M204 S{}\nG1 X{} E1 F600\n",
+                3000 + i * 500,
+                10 * (i + 1)
+            ));
+        }
+        let st = study(&accel, None, None);
+        let (changes, _) = validate_with(
+            &asks(vec![raw("default_acceleration", "down", 2000.0)]),
+            st.facts(),
+        );
+        assert_eq!(changes[0].runtime_script, None);
+        assert!(
+            changes[0]
+                .runtime_note
+                .as_deref()
+                .unwrap_or_default()
+                .contains("M204"),
+            "{changes:?}"
+        );
+        // A preheat, the first layer, the rest, and the heater off at the end:
+        // a typed temperature lasts through that.
+        let temps = "M104 S150\nM104 S280\nM83\n;LAYER_CHANGE\n;Z:0.2\nG1 X10 E1 F600\nM104 S275\nG1 X20 E1 F600\nM104 S0\n";
+        let st = study(temps, None, None);
+        let (changes, _) = validate_with(
+            &asks(vec![raw("nozzle_temperature", "down", 265.0)]),
+            st.facts(),
+        );
+        assert_eq!(
+            changes[0].runtime_script.as_deref(),
+            Some("M104 S265"),
+            "{changes:?}"
+        );
+    }
+
+    #[test]
+    fn a_summary_that_named_no_fault_keeps_the_answer_before_its_note() {
+        let mut a = suggestion("stringing");
+        a.causes.clear();
+        a.summary = "Strings between the parts. Nothing named a fault.".into();
+        let mut b = a.clone();
+        b.summary = "Another reading.".into();
+        let d = aggregate(&[a, b], 2);
+        assert!(
+            d.summary.starts_with("Strings between the parts."),
+            "{}",
+            d.summary
+        );
+        assert!(
+            d.summary.ends_with("[2 samples, none named a top fault.]"),
+            "{}",
+            d.summary
+        );
+    }
+
+    #[test]
+    fn with_a_curve_the_evidence_holds_the_peak_against_the_ceiling_where_it_is_asked() {
+        // Three slow lines at 200 °C, then one at 280 °C asking 20 mm³/s. The
+        // curve gives 10 at 200 and 24 at 280, so nothing is over; held
+        // against the usual 10, the peak would look like a fault.
+        let prog = "M104 S200\nG90\nG92 E0\nG1 X10 E0.5 F600\nG1 X20 E1.0 F600\nG1 X30 E1.5 F600\nM104 S280\nG1 X40 E4.0 F2000\n";
+        let p = Printer {
+            max_volumetric_speed_mm3_s: None,
+            // Written out of order on purpose: it is read by temperature.
+            flow_ceiling_curve: vec![[280.0, 24.0], [200.0, 10.0]],
+            ..printer()
+        };
+        let ceiling = config(1).ceiling_for(&p);
+        assert_eq!(ceiling, (10.0, true), "a curve alone is a measurement");
+        let ev = digest(prog, Some(&p), Some(ceiling));
+        let flow = &ev.file["flow"];
+        assert_eq!(flow["violating_moves"], 0, "{flow}");
+        assert_eq!(flow["ceiling_mm3_s"], 10.0, "{flow}");
+        assert_eq!(flow["ceiling_varies"], true, "{flow}");
+        assert_eq!(flow["max_ceiling_mm3_s"], 24.0, "{flow}");
+        let peak = flow["max_observed_mm3_s"].as_f64().unwrap();
+        assert!(peak > 19.0 && peak < 21.0, "{flow}");
+        assert!(
+            !ev.findings.iter().any(|f| f.id == "flow_over_ceiling"),
+            "{:?}",
+            ev.findings
+        );
+        // One ceiling in the evidence, and the model is told that it moves.
+        let printer = ev.printer.as_ref().unwrap();
+        assert_eq!(printer.ceiling_mm3_s, 10.0);
+        assert!(printer.ceiling_measured);
+        let said = user_text(&ev);
+        assert!(said.contains("moves with the nozzle temperature"), "{said}");
+        assert!(instructions(&config(1)).contains("`flow.max_ceiling_mm3_s`"));
     }
 }

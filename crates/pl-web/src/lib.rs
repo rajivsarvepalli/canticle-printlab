@@ -13,26 +13,57 @@
 //! put a reverse proxy with auth in front of it — the docs show the compose
 //! settings for both.
 
+pub mod demo;
+pub mod jobs;
+
 use axum::extract::{DefaultBodyLimit, Multipart, Path, Query, State};
-use axum::http::{header, StatusCode};
-use axum::response::{Html, IntoResponse, Response};
+use axum::http::{HeaderValue, StatusCode, header};
+use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use base64::Engine as _;
+use jobs::{Jobs, Outcome};
 use pl_config::Config;
 use pl_config::{Overlay, Registry};
-use pl_diagnose::{Ask, Engine, Image, PrintSource, Report};
+use pl_diagnose::{Ask, Engine, Image, OnStage, PrintSource, Report, Stage};
 use pl_llm::ResponsesApi;
 use pl_printers::{GcodeFile, Health};
 use serde::{Deserialize, Serialize};
-use serde_json::{json, Value};
+use serde_json::{Value, json};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 use thiserror::Error;
+
+/// Diagnoses that may be in flight at once, whichever route started them. Each
+/// holds its photos and its program until it ends, and a model on one GPU
+/// answers one at a time anyway.
+pub const MAX_DIAGNOSES: usize = 3;
+
+/// One diagnosis in flight. Its place is given back when this is dropped: when
+/// the run ends, when it panics, and when a client that was waiting goes away.
+struct Slot(Arc<AtomicUsize>);
+
+impl Drop for Slot {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::AcqRel);
+    }
+}
 
 /// The page, the script, the stylesheet — embedded, so the release binary is the
 /// entire deployment artifact.
 const INDEX: &str = include_str!("../static/index.html");
 const APP_JS: &str = include_str!("../static/app.js");
 const STYLE: &str = include_str!("../static/style.css");
+const ICON: &str = include_str!("../static/icon.svg");
+const MANIFEST: &str = include_str!("../static/manifest.webmanifest");
+
+/// What a browser may do with the page. It loads its own script and stylesheet
+/// and talks to its own origin, and nothing else: a model's words and a
+/// printer's filenames are text on this page, and this is the second lock on
+/// that door. Photos are previewed from memory, hence `blob:` and `data:`.
+const CONTENT_SECURITY_POLICY: &str = "default-src 'self'; img-src 'self' data: blob:; \
+     style-src 'self'; script-src 'self'; connect-src 'self'; base-uri 'none'; \
+     form-action 'self'; frame-ancestors 'self'";
 
 /// Handler failure, mapped to a JSON error body with an honest status code.
 #[derive(Debug, Error)]
@@ -46,6 +77,10 @@ pub enum Error {
     /// The operator has not enabled this action for this printer.
     #[error("{0}")]
     Forbidden(String),
+    /// Enough diagnoses are running already. Each one holds its photos and
+    /// its program until it ends.
+    #[error("{0}")]
+    Busy(String),
     /// The deployment is not configured yet. The console is the fix, so the
     /// message names it: a container that boots empty and then refuses politely
     /// is a better first run than one that crash-loops until you edit a file.
@@ -71,6 +106,7 @@ impl Error {
             Self::NotFound(m) => (StatusCode::NOT_FOUND, m.clone()),
             Self::BadRequest(m) => (StatusCode::BAD_REQUEST, m.clone()),
             Self::Forbidden(m) => (StatusCode::FORBIDDEN, m.clone()),
+            Self::Busy(m) => (StatusCode::TOO_MANY_REQUESTS, m.clone()),
             Self::Setup(m) => (StatusCode::PRECONDITION_FAILED, m.clone()),
             Self::Record(m) => (StatusCode::INTERNAL_SERVER_ERROR, m.clone()),
             Self::Printer(e) => {
@@ -115,11 +151,23 @@ impl IntoResponse for Error {
 /// are in flight, and a handler must not hold that lock for the length of a
 /// diagnosis.
 pub trait Backend: Send + Sync + 'static {
-    /// Run one diagnosis.
+    /// Run one diagnosis, telling `on` each stage as it is reached.
     fn diagnose<'a>(
         &'a self,
         ask: &'a Ask,
+        on: OnStage<'a>,
     ) -> impl std::future::Future<Output = Result<Report, pl_diagnose::Error>> + Send;
+
+    /// The newest runs in the record, newest first, as list rows. Empty when
+    /// nothing is recorded.
+    fn reports(&self, _limit: usize) -> Vec<Value> {
+        Vec::new()
+    }
+
+    /// One recorded run, as the diagnose route returned it.
+    fn report(&self, _id: &str) -> Option<Value> {
+        None
+    }
 
     /// Health of one configured printer.
     fn health_one(
@@ -181,6 +229,12 @@ pub trait Backend: Send + Sync + 'static {
 
     /// A snapshot of the configuration in force.
     fn config(&self) -> Config;
+
+    /// True for the built-in demo, so the page can say that the printer and the
+    /// model in front of it are not real.
+    fn demo(&self) -> bool {
+        false
+    }
 }
 
 /// One immutable view of the configuration plus the transports built from it.
@@ -275,15 +329,28 @@ impl Live {
 }
 
 impl Backend for Live {
-    async fn diagnose(&self, ask: &Ask) -> Result<Report, pl_diagnose::Error> {
+    async fn diagnose(&self, ask: &Ask, on: OnStage<'_>) -> Result<Report, pl_diagnose::Error> {
         let snap = self.snapshot();
-        let report = snap.engine().diagnose(ask).await?;
+        let report = snap.engine().diagnose_with(ask, on).await?;
         // A failed record must not cost the user their answer.
         let cfg = &snap.cfg;
         if let Err(e) = pl_diagnose::record_to_disk(cfg, &report, &ask.images) {
             tracing::warn!(error = %e, "could not append to the diagnosis record");
         }
         Ok(report)
+    }
+
+    fn reports(&self, limit: usize) -> Vec<Value> {
+        match self.registry().config.web.record_path.as_deref() {
+            Some(path) => pl_diagnose::record::recent(std::path::Path::new(path), limit),
+            None => Vec::new(),
+        }
+    }
+
+    fn report(&self, id: &str) -> Option<Value> {
+        let path = self.registry().config.web.record_path.clone()?;
+        let rec = pl_diagnose::record::find(std::path::Path::new(&path), id)?;
+        Report::from_record(&rec).map(|r| r.to_json())
     }
 
     async fn health_one(&self, name: &str) -> Result<Health, Error> {
@@ -294,11 +361,15 @@ impl Backend for Live {
 
     async fn health_all(&self) -> Vec<Health> {
         let snap = self.snapshot();
-        let mut out = Vec::new();
-        for p in &snap.cfg.printers {
-            out.push(pl_printers::health(&snap.moonraker, p).await);
-        }
-        out
+        // All at once: one printer that is switched off costs its connect
+        // timeout, and asked in turn every printer after it waits for that.
+        futures_util::future::join_all(
+            snap.cfg
+                .printers
+                .iter()
+                .map(|p| pl_printers::health(&snap.moonraker, p)),
+        )
+        .await
     }
 
     async fn files(&self, name: &str) -> Result<Vec<GcodeFile>, Error> {
@@ -318,9 +389,10 @@ impl Backend for Live {
         let printer = self.printer(&snap, name)?;
         let matches = needle.filter(|q| !q.trim().is_empty());
         if let Some(q) = matches {
-            let jobs =
+            let found =
                 pl_printers::search_history(&snap.moonraker, printer, &q, HISTORY_SEARCH_MAX)
                     .await?;
+            let jobs = found.jobs;
             let shown = jobs.len().min(limit);
             return Ok(json!({
                 "printer": name,
@@ -330,7 +402,8 @@ impl Backend for Live {
                 // A search that found more than it showed is worth a "load more".
                 "has_more": jobs.len() > shown,
                 "jobs": jobs.into_iter().take(limit).collect::<Vec<_>>(),
-                "searched": HISTORY_SEARCH_MAX,
+                // How far back it looked: all of a short history, or the bound.
+                "searched": found.searched,
             }));
         }
         let page = pl_printers::history(&snap.moonraker, printer, limit, offset).await?;
@@ -367,7 +440,18 @@ impl Backend for Live {
         if let Err(e) = check_base_url(url) {
             return json!({"url": url, "ok": false, "problem": e});
         }
-        let printer = pl_printers::scratch_printer(url, api_key.filter(|k| !k.trim().is_empty()));
+        // A key that is saved is used when none was typed, and only for the
+        // address it was saved for. The page is never sent a saved key, so a
+        // test that left it out would fail on a printer that works.
+        let key = api_key.filter(|k| !k.trim().is_empty()).or_else(|| {
+            self.snapshot()
+                .cfg
+                .printers
+                .iter()
+                .find(|p| pl_config::same_address(p.base_url(), url))
+                .and_then(|p| p.api_key.clone())
+        });
+        let printer = pl_printers::scratch_printer(url, key);
         let h =
             pl_printers::health(&pl_printers::Http::with_client(self.http.clone()), &printer).await;
         let mut v = health_json(&h);
@@ -394,7 +478,14 @@ impl Backend for Live {
         if let Err(e) = check_base_url(base_url) {
             return json!({"base_url": base_url, "ok": false, "problem": e});
         }
-        let key = api_key.filter(|k| !k.trim().is_empty());
+        // As for a printer: the saved key, for the saved address, when none
+        // was typed.
+        let key = api_key.filter(|k| !k.trim().is_empty()).or_else(|| {
+            let cfg = &self.snapshot().cfg;
+            pl_config::same_address(cfg.llm.base_url(), base_url)
+                .then(|| cfg.llm.api_key.clone())
+                .flatten()
+        });
         let mut out = json!({
             "base_url": base_url,
             "responses_url": responses_url_of(base_url),
@@ -532,6 +623,11 @@ pub fn settings_json(cfg: &Config) -> Value {
             "filament_diameter_mm": p.filament_diameter_mm,
             "ceiling_mm3_s": cfg.ceiling_for(p).0,
             "ceiling_measured": cfg.ceiling_for(p).1,
+            // The flat limit as it was set, which is what the form edits. A
+            // printer held to a curve alone has none.
+            "ceiling_set": p.max_volumetric_speed_mm3_s,
+            // The page has no field for a curve; it says that one is kept.
+            "ceiling_curve_points": p.flow_ceiling_curve.len(),
             "allow_print_start": p.allow_print_start,
             "api_key_set": p.api_key.is_some(),
         })).collect::<Vec<_>>(),
@@ -560,15 +656,21 @@ pub fn settings_json(cfg: &Config) -> Value {
     })
 }
 
-/// Shared handler state. Cloning is cheap: one `Arc` bump per request.
+/// Shared handler state. Cloning is cheap: a few `Arc` bumps per request.
 pub struct App<B: Backend> {
-    backend: std::sync::Arc<B>,
+    backend: Arc<B>,
+    jobs: Arc<Mutex<Jobs>>,
+    in_flight: Arc<AtomicUsize>,
+    static_dir: Option<Arc<std::path::PathBuf>>,
 }
 
 impl<B: Backend> Clone for App<B> {
     fn clone(&self) -> Self {
         Self {
-            backend: std::sync::Arc::clone(&self.backend),
+            backend: Arc::clone(&self.backend),
+            jobs: Arc::clone(&self.jobs),
+            in_flight: Arc::clone(&self.in_flight),
+            static_dir: self.static_dir.clone(),
         }
     }
 }
@@ -578,9 +680,80 @@ impl<B: Backend> App<B> {
     #[must_use]
     pub fn new(backend: B) -> Self {
         Self {
-            backend: std::sync::Arc::new(backend),
+            backend: Arc::new(backend),
+            jobs: Arc::new(Mutex::new(Jobs::default())),
+            in_flight: Arc::new(AtomicUsize::new(0)),
+            static_dir: None,
         }
     }
+
+    /// Serve the page from a directory instead of from the binary, read afresh
+    /// on every request. For working on the page: edit, reload, look — no
+    /// rebuild. Only the page's own files are ever read from it.
+    #[must_use]
+    pub fn with_static_dir(mut self, dir: impl Into<std::path::PathBuf>) -> Self {
+        self.static_dir = Some(Arc::new(dir.into()));
+        self
+    }
+
+    fn jobs(&self) -> std::sync::MutexGuard<'_, Jobs> {
+        self.jobs
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// A place for one more diagnosis, or the reason there is none.
+    fn slot(&self) -> Result<Slot, Error> {
+        // Increment, then hand the ticket back if the room was already full:
+        // `fetch_update` is deprecated on current stable, and this form reads
+        // better anyway — the limit is a soft reservation, never a torn count.
+        let prev = self.in_flight.fetch_add(1, Ordering::AcqRel);
+        if prev < MAX_DIAGNOSES {
+            return Ok(Slot(Arc::clone(&self.in_flight)));
+        }
+        self.in_flight.fetch_sub(1, Ordering::Release);
+        Err(Error::Busy(format!(
+            "{MAX_DIAGNOSES} diagnoses are running already; start this one when one of them is done"
+        )))
+    }
+
+    /// One of the page's files: from the directory when one was given and has
+    /// it, from the binary otherwise.
+    fn asset(&self, name: &str, embedded: &'static str) -> std::borrow::Cow<'static, str> {
+        if let Some(dir) = &self.static_dir {
+            match std::fs::read_to_string(dir.join(name)) {
+                Ok(text) => return text.into(),
+                Err(e) => tracing::warn!(file = name, error = %e, "static override unreadable"),
+            }
+        }
+        embedded.into()
+    }
+}
+
+/// Headers every response carries.
+async fn harden(req: axum::extract::Request, next: axum::middleware::Next) -> Response {
+    let live = req.uri().path().starts_with("/api/") || req.uri().path() == "/healthz";
+    let mut resp = next.run(req).await;
+    let headers = resp.headers_mut();
+    headers.insert(
+        header::X_CONTENT_TYPE_OPTIONS,
+        HeaderValue::from_static("nosniff"),
+    );
+    headers.insert(
+        header::REFERRER_POLICY,
+        HeaderValue::from_static("no-referrer"),
+    );
+    headers.insert(
+        header::CONTENT_SECURITY_POLICY,
+        HeaderValue::from_static(CONTENT_SECURITY_POLICY),
+    );
+    // Answers are about now and are never reused. The page itself may be kept,
+    // but checked each time: after an upgrade the old page must not linger.
+    headers.insert(
+        header::CACHE_CONTROL,
+        HeaderValue::from_static(if live { "no-store" } else { "no-cache" }),
+    );
+    resp
 }
 
 /// The whole router, including the embedded page.
@@ -598,9 +771,12 @@ pub fn router<B: Backend>(app: App<B>) -> Router {
         .route("/", get(index))
         .route("/app.js", get(app_js))
         .route("/style.css", get(style))
+        .route("/icon.svg", get(icon))
+        .route("/manifest.webmanifest", get(manifest))
         .route("/healthz", get(healthz))
         .route("/api/config", get(config_route))
         .route("/api/catalog", get(catalog_route))
+        .route("/api/method", get(method_route))
         .route("/api/printers", get(printers))
         .route("/api/printers/{name}/files", get(files))
         .route("/api/printers/{name}/history", get(history_route))
@@ -617,16 +793,26 @@ pub fn router<B: Backend>(app: App<B>) -> Router {
         .route("/api/doctor", get(doctor))
         .route("/api/diagnose", post(diagnose))
         .route("/api/diagnose/upload", post(diagnose_upload))
+        .route("/api/jobs", post(job_start))
+        .route("/api/jobs/{id}", get(job_get))
+        .route("/api/reports", get(reports_route))
+        .route("/api/reports/{id}", get(report_route))
         .fallback(not_found)
         .layer(DefaultBodyLimit::max(limit))
+        .layer(axum::middleware::from_fn(harden))
         .with_state(app)
 }
 
 /// Start the server and run until the process is stopped.
 pub async fn serve<B: Backend>(app: App<B>) -> Result<(), std::io::Error> {
     let bind = app.backend.config().web.bind.clone();
+    serve_at(app, &bind).await
+}
+
+/// [`serve`], on an address other than the configured one.
+pub async fn serve_at<B: Backend>(app: App<B>, bind: &str) -> Result<(), std::io::Error> {
     let router = router(app);
-    let listener = tokio::net::TcpListener::bind(&bind).await?;
+    let listener = tokio::net::TcpListener::bind(bind).await?;
     tracing::info!(bind = %bind, "printlab web listening");
     axum::serve(listener, router)
         .with_graceful_shutdown(shutdown_signal())
@@ -659,20 +845,35 @@ async fn shutdown_signal() {
 // Pages
 // ---------------------------------------------------------------------------
 
-async fn index() -> Html<&'static str> {
-    Html(INDEX)
+fn page(content_type: &'static str, body: std::borrow::Cow<'static, str>) -> Response {
+    ([(header::CONTENT_TYPE, content_type)], body).into_response()
 }
 
-async fn app_js() -> Response {
-    (
-        [(header::CONTENT_TYPE, "text/javascript; charset=utf-8")],
-        APP_JS,
+async fn index<B: Backend>(State(app): State<App<B>>) -> Response {
+    page("text/html; charset=utf-8", app.asset("index.html", INDEX))
+}
+
+async fn app_js<B: Backend>(State(app): State<App<B>>) -> Response {
+    page(
+        "text/javascript; charset=utf-8",
+        app.asset("app.js", APP_JS),
     )
-        .into_response()
 }
 
-async fn style() -> Response {
-    ([(header::CONTENT_TYPE, "text/css; charset=utf-8")], STYLE).into_response()
+async fn style<B: Backend>(State(app): State<App<B>>) -> Response {
+    page("text/css; charset=utf-8", app.asset("style.css", STYLE))
+}
+
+async fn icon<B: Backend>(State(app): State<App<B>>) -> Response {
+    page("image/svg+xml", app.asset("icon.svg", ICON))
+}
+
+/// What lets a phone keep the page on its home screen as an app.
+async fn manifest<B: Backend>(State(app): State<App<B>>) -> Response {
+    page(
+        "application/manifest+json",
+        app.asset("manifest.webmanifest", MANIFEST),
+    )
 }
 
 async fn not_found() -> Response {
@@ -692,6 +893,7 @@ async fn healthz<B: Backend>(State(app): State<App<B>>) -> Json<Value> {
         "missing": missing,
         "printers": cfg.printers.len(),
         "model": cfg.llm.model,
+        "demo": app.backend.demo(),
         "version": env!("CARGO_PKG_VERSION"),
     }))
 }
@@ -735,6 +937,8 @@ async fn config_route<B: Backend>(State(app): State<App<B>>) -> Json<Value> {
         "recording": cfg.web.record_path,
         "ready": cfg.ready(),
         "missing": cfg.unconfigured(),
+        "demo": app.backend.demo(),
+        "version": env!("CARGO_PKG_VERSION"),
     }))
 }
 
@@ -742,6 +946,15 @@ async fn config_route<B: Backend>(State(app): State<App<B>>) -> Json<Value> {
 /// names the model was allowed to use.
 async fn catalog_route() -> Json<Value> {
     Json(serde_json::to_value(pl_orca::catalog()).unwrap_or_else(|_| json!([])))
+}
+
+/// The method a report follows, so the page can say why it is laid out the way
+/// it is. The same list the model is instructed with.
+async fn method_route() -> Json<Value> {
+    Json(json!({
+        "principles": pl_diagnose::method::principles(),
+        "document": "docs/DEBUGGING.md",
+    }))
 }
 
 /// Health as the UI sees it. `ok` is a derived question, so it is spelled out
@@ -1065,8 +1278,140 @@ async fn diagnose<B: Backend>(
     let cfg = app.backend.config();
     let ask = body.into_ask(&cfg)?;
     not_ready(&cfg, &ask)?;
-    let report = app.backend.diagnose(&ask).await?;
-    Ok(Json(report.to_json()))
+    let _slot = app.slot()?;
+    let report = app.backend.diagnose(&ask, &|_| {}).await?.to_json();
+    app.jobs().remember(report.clone());
+    Ok(Json(report))
+}
+
+/// Start a diagnosis and answer at once with a job to ask about.
+///
+/// The same request as [`diagnose`], and refused for the same reasons before
+/// anything is spent. What differs is that the work goes on after the answer:
+/// a page whose connection drops, or whose phone locks, asks for the job again
+/// when it is back. See [`jobs`].
+async fn job_start<B: Backend>(
+    State(app): State<App<B>>,
+    Json(body): Json<DiagnoseRequest>,
+) -> Result<Response, Error> {
+    let cfg = app.backend.config();
+    let ask = body.into_ask(&cfg)?;
+    not_ready(&cfg, &ask)?;
+    let slot = app.slot()?;
+    let id = app.jobs().start(
+        ask.printer.clone(),
+        ask.filename.clone(),
+        cfg.llm.samples.max(1),
+    );
+
+    let (backend, store, job) = (Arc::clone(&app.backend), Arc::clone(&app.jobs), id.clone());
+    let work = tokio::spawn(async move {
+        let lock = || {
+            store
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+        };
+        let on = |stage: Stage| lock().stage(&job, stage);
+        let outcome = match backend.diagnose(&ask, &on).await {
+            Ok(report) => Outcome::Done(report.to_json()),
+            Err(e) => {
+                let (status, error) = Error::Diagnose(e).parts();
+                Outcome::Failed {
+                    status: status.as_u16(),
+                    error,
+                }
+            }
+        };
+        // The place is free before the job says it has ended, so whoever sees
+        // "done" can start the next one. A run that panics gives it back when
+        // this task is dropped.
+        drop(slot);
+        lock().finish(&job, outcome);
+    });
+    // A run that dies must say so. Left as "running", the page waits for ever.
+    let (store, job) = (Arc::clone(&app.jobs), id.clone());
+    tokio::spawn(async move {
+        if let Err(e) = work.await {
+            tracing::warn!(error = %e, "a diagnosis stopped without an answer");
+            store
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .finish(
+                    &job,
+                    Outcome::Failed {
+                        status: StatusCode::INTERNAL_SERVER_ERROR.as_u16(),
+                        error: "the run stopped unexpectedly; the service log has the reason"
+                            .into(),
+                    },
+                );
+        }
+    });
+
+    let seen = app.jobs().get(&id).map_or_else(
+        || json!({"id": id, "status": "running"}),
+        jobs::Job::to_json,
+    );
+    Ok((StatusCode::ACCEPTED, Json(seen)).into_response())
+}
+
+/// Where a job has got to, and its report once it is done.
+async fn job_get<B: Backend>(
+    State(app): State<App<B>>,
+    Path(id): Path<String>,
+) -> Result<Json<Value>, Error> {
+    app.jobs()
+        .get(&id)
+        .map(|job| Json(job.to_json()))
+        .ok_or_else(|| {
+            Error::NotFound(format!(
+                "no run {id:?}: it finished long ago, or the service has restarted since"
+            ))
+        })
+}
+
+#[derive(Deserialize)]
+struct ReportsQuery {
+    /// How many runs to list. Default 10.
+    #[serde(default)]
+    limit: Option<usize>,
+}
+
+/// The newest runs, newest first: the ones this process produced, and the ones
+/// in the record from before it started.
+async fn reports_route<B: Backend>(
+    State(app): State<App<B>>,
+    Query(q): Query<ReportsQuery>,
+) -> Json<Value> {
+    let limit = q.limit.unwrap_or(10).clamp(1, 50);
+    let mut rows: Vec<Value> = app
+        .jobs()
+        .reports()
+        .into_iter()
+        .filter_map(pl_diagnose::record::row)
+        .collect();
+    for row in app.backend.reports(limit) {
+        if !rows.iter().any(|r| r["id"] == row["id"]) {
+            rows.push(row);
+        }
+    }
+    // RFC 3339 in UTC sorts as text.
+    rows.sort_by(|a, b| b["at"].as_str().cmp(&a["at"].as_str()));
+    rows.truncate(limit);
+    Json(json!({
+        "reports": rows,
+        "recording": app.backend.config().web.record_path,
+    }))
+}
+
+/// One run, as the diagnose route returned it.
+async fn report_route<B: Backend>(
+    State(app): State<App<B>>,
+    Path(id): Path<String>,
+) -> Result<Json<Value>, Error> {
+    let held = app.jobs().report(&id).cloned();
+    held.or_else(|| app.backend.report(&id))
+        .map(Json)
+        .ok_or_else(|| Error::NotFound(format!("no report {id:?} in the record")))
 }
 
 /// Refuse a diagnosis that cannot work yet, in the same words the startup log
@@ -1152,13 +1497,16 @@ async fn diagnose_upload<B: Backend>(
         source: None,
     };
     not_ready(&cfg, &ask)?;
-    let report = app.backend.diagnose(&ask).await?;
-    Ok(Json(report.to_json()))
+    let _slot = app.slot()?;
+    let report = app.backend.diagnose(&ask, &|_| {}).await?.to_json();
+    app.jobs().remember(report.clone());
+    Ok(Json(report))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use pl_config::same_address;
 
     #[test]
     fn images_are_identified_by_bytes_not_by_claims() {
@@ -1249,11 +1597,34 @@ mod tests {
             ],
             ..Default::default()
         };
-        assert!(too_many
-            .into_ask(&cfg)
-            .unwrap_err()
-            .to_string()
-            .contains("more than the 1"));
+        assert!(
+            too_many
+                .into_ask(&cfg)
+                .unwrap_err()
+                .to_string()
+                .contains("more than the 1")
+        );
+    }
+
+    #[test]
+    fn a_saved_key_is_only_for_the_address_it_was_saved_for() {
+        assert!(same_address(
+            "http://10.0.0.5:7125",
+            "http://10.0.0.5:7125/"
+        ));
+        assert!(same_address(
+            " http://Voron.local:7125 ",
+            "http://voron.local:7125"
+        ));
+        assert!(!same_address(
+            "http://10.0.0.5:7125",
+            "http://10.0.0.6:7125"
+        ));
+        assert!(!same_address(
+            "http://10.0.0.5:7125",
+            "http://10.0.0.5:7126"
+        ));
+        assert!(!same_address("", ""), "nothing saved matches nothing typed");
     }
 
     #[test]

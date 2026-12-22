@@ -20,12 +20,19 @@ USAGE
     printlab <command> [args]
 
 COMMANDS
-    serve [--config FILE] [--bind HOST:PORT] [--model ID]
+    serve [--config FILE] [--bind HOST:PORT] [--model ID] [--static DIR]
+    serve --demo [--bind HOST:PORT] [--static DIR]
         Run the web service: pick a printer, pick its G-code, drop photos, get
         the OrcaSlicer settings to change. Config from --config, then
         $PRINTLAB_CONFIG, then ./config/printlab.json, then the environment
         (PRINTLAB_PRINTERS, PRINTLAB_LLM_BASE_URL, PRINTLAB_LLM_API_KEY,
         PRINTLAB_MODEL). Serves on web.bind; no auth — keep it on the LAN.
+        --demo runs the same service on a built-in printer, a built-in print
+        that failed and a scripted model: no config is read, nothing is
+        contacted and nothing is written, so the page can be tried with nothing
+        plugged in. It listens on 127.0.0.1:8130 unless --bind says otherwise.
+        --static DIR serves the page's files from a directory, read on every
+        request, instead of from the binary: edit, reload, look.
 
     ping [URL]
         GET /healthz and exit nonzero if the service is not answering. This is
@@ -40,10 +47,11 @@ COMMANDS
     diagnose (--gcode FILE|- | --on-printer PATH --printer NAME)
              [--image PHOTO]... [--notes TEXT] [--printer NAME]
              [--flow-ceiling MM3_S] [--json] [--out REPORT.md]
-             [--orca-json CHANGES.json] [--no-llm]
+             [--orca-json CHANGES.json] [--no-llm [--prompt]]
         One diagnosis from the shell — the same pipeline the page runs.
         --no-llm stops at the evidence and prints the JSON that would have been
-        sent, which is how you check what the model actually got. --flow-ceiling
+        sent, which is how you check what the model actually got; add --prompt
+        to print the words themselves, instructions and all. --flow-ceiling
         grades the requested flow when no printer is configured; without either,
         the digest carries no flow verdict rather than an invented one.
 
@@ -202,6 +210,15 @@ fn features_cmd(args: &[String]) -> Result<(), String> {
     outln!("{}", f.to_json());
     if let Some(flow) = &f.flow {
         eprintln!("{}", flow.summary());
+    }
+    // The reading, held against the totals the slicer wrote in the file.
+    let check = pl_gcode::Check::of(&f, &pl_gcode::SlicerInfo::read(&program).declared);
+    if check.made() {
+        if check.agrees() {
+            eprintln!("check: {}", check.agreement());
+        } else {
+            eprintln!("check: MISMATCH: {}", check.problems().join("; "));
+        }
     }
     Ok(())
 }

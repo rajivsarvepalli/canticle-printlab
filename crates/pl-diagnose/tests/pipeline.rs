@@ -97,7 +97,7 @@ fn suggestion(fault: &str, conf: f64, metric: &str, pred: f64) -> String {
             {"setting": "filament_flow_ratio", "direction": "up", "value": 1.02,
              "current": 1.0, "why": "measured width under nominal", "confidence": 0.65, "order": 1},
             {"setting": "wall_loops", "direction": "up", "value": 4,
-             "current": 2, "why": "aliases to walls_num", "confidence": 0.4, "order": 2},
+             "current": 2, "why": "the real key, kept as written", "confidence": 0.4, "order": 2},
             {"setting": "nozzle_self_cleaning_cycle", "direction": "set", "value": 1,
              "current": null, "why": "not a real setting", "confidence": 0.2, "order": 3}
         ],
@@ -204,8 +204,8 @@ async fn a_file_and_two_photos_become_a_validated_change_list() {
     assert_eq!(d.agreement.fraction, 1.0);
     assert_eq!(
         d.changes.iter().map(|c| c.key.as_str()).collect::<Vec<_>>(),
-        vec!["filament_flow_ratio", "walls_num"],
-        "only catalog settings survive, in the model's own order, with the alias          `wall_loops` resolved to OrcaSlicer's real key"
+        vec!["filament_flow_ratio", "wall_loops"],
+        "only catalog settings survive, in the model's own order; `wall_loops` is OrcaSlicer's own key"
     );
     assert!(
         d.rejected
