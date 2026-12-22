@@ -271,3 +271,23 @@ fn pl_diagnose_shape() -> Value {
         "properties": {"summary": {"type": "string"}}
     })
 }
+
+#[tokio::test]
+async fn a_success_body_that_carries_error_null_is_a_success() {
+    // The shape several OpenAI-compatible servers send: the key is always there,
+    // null when nothing went wrong. Treating presence as failure discarded every
+    // reply from such a server, which surfaced as the useless "0 of 3 samples
+    // usable: llm returned 200 … : null".
+    let server = Server::default();
+    server.push_reply(
+        StatusCode::OK,
+        json!({"error": null, "status": "completed", "output_text": "{\"summary\":\"fine\"}"}),
+    );
+    let base = spawn(server).await;
+    let api = ResponsesApi::new(cfg(&base));
+    let text = api
+        .complete(&json!({}))
+        .await
+        .expect("an error field of null is a success");
+    assert_eq!(text, "{\"summary\":\"fine\"}");
+}

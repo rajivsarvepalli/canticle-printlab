@@ -186,8 +186,12 @@ impl Llm for ResponsesApi {
             detail: format!("{e}: {}", trim(&text)),
         })?;
         // A server that answers 200 with `{"error": ...}` in the body is common
-        // enough with proxies in front of llama.cpp to be worth checking.
-        if let Some(err) = reply.get("error") {
+        // enough with proxies in front of llama.cpp to be worth checking. But it
+        // has to be an error, not merely the key: several OpenAI-compatible
+        // servers always send `"error": null` on success, and reading presence as
+        // failure throws away every good answer — which is what "0 of 3 samples
+        // usable: llm returned 200 … null" was.
+        if let Some(err) = reported_failure(&reply) {
             return Err(Error::Status {
                 status: 200,
                 url,
@@ -202,6 +206,12 @@ impl Llm for ResponsesApi {
     fn model(&self) -> &str {
         &self.cfg.model
     }
+}
+
+/// A 200 whose body carries a real error. An explicit JSON `null` means "none":
+/// the field's presence is not the signal, its value is.
+fn reported_failure(reply: &Value) -> Option<&Value> {
+    reply.get("error").filter(|e| !e.is_null())
 }
 
 /// What a scripted model does on one call.

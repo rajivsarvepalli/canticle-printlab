@@ -250,8 +250,10 @@ async fn send_json(
         path: path.to_string(),
     })?;
     // Moonraker reports RPC failures inside a 200 body, so the envelope has to
-    // be checked even when the status said fine.
-    if let Some(err) = value.get("error") {
+    // be checked even when the status said fine. A null `error` means no error —
+    // forks include the key on success, and treating presence as failure makes a
+    // healthy printer unreadable.
+    if let Some(err) = value.get("error").filter(|e| !e.is_null()) {
         return Err(Error::Rpc {
             printer: printer.name.clone(),
             code: err.get("code").and_then(Value::as_i64).unwrap_or(-1),
@@ -1776,5 +1778,20 @@ mod tests {
             "the search must page: {:?}",
             fork.paths()
         );
+    }
+
+    #[tokio::test]
+    async fn a_success_envelope_that_carries_error_null_is_a_success() {
+        // Same class as the model client's: a fork that always sends the key made
+        // every healthy printer report an error of its own making.
+        let fork = Fork::new(&[(
+            "/server/info",
+            json!({
+                "error": null,
+                "result": {"klippy_connected": true, "klippy_state": "ready", "failed_components": []}
+            }),
+        )]);
+        let h = health(&fork, &printer()).await;
+        assert!(h.ok(), "a null error is not a problem: {h:?}");
     }
 }

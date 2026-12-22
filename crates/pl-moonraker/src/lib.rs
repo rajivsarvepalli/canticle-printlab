@@ -195,8 +195,11 @@ impl Request {
     }
 
     /// Turn a Moonraker reply into the payload, or a typed error.
+    ///
+    /// `"error": null` is a success: some servers include the key always, and
+    /// reading presence as failure would make every call look broken.
     pub fn parse_response(reply: &Value) -> Result<Value, Error> {
-        if let Some(err) = reply.get("error") {
+        if let Some(err) = reply.get("error").filter(|e| !e.is_null()) {
             return Err(Error::Rpc {
                 code: err.get("code").and_then(Value::as_i64).unwrap_or(-1),
                 message: err
@@ -324,5 +327,17 @@ mod tests {
             .is_ok();
         assert!(ok);
         assert_eq!(rec.sent.borrow().len(), 1);
+    }
+
+    #[test]
+    fn an_error_field_of_null_is_not_an_error() {
+        // Some servers include `"error": null` on every successful reply. Reading
+        // the key's presence as failure makes a working printer look completely
+        // broken, which is far worse than missing one error path.
+        let ok = Request::parse_response(&json!({"result": {"state": "ready"}, "error": null}));
+        assert!(ok.is_ok(), "{ok:?}");
+        assert_eq!(ok.unwrap()["state"], "ready");
+        let bad = Request::parse_response(&json!({"error": {"code": -32001, "message": "no"}}));
+        assert!(matches!(bad, Err(Error::Rpc { .. })), "{bad:?}");
     }
 }
