@@ -17,7 +17,7 @@ pub mod demo;
 pub mod jobs;
 
 use axum::extract::{DefaultBodyLimit, Multipart, Path, Query, State};
-use axum::http::{HeaderValue, StatusCode, header};
+use axum::http::{header, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
@@ -29,7 +29,7 @@ use pl_diagnose::{Ask, Engine, Image, OnStage, PrintSource, Report, Stage};
 use pl_llm::ResponsesApi;
 use pl_printers::{GcodeFile, Health};
 use serde::{Deserialize, Serialize};
-use serde_json::{Value, json};
+use serde_json::{json, Value};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use thiserror::Error;
@@ -1597,13 +1597,11 @@ mod tests {
             ],
             ..Default::default()
         };
-        assert!(
-            too_many
-                .into_ask(&cfg)
-                .unwrap_err()
-                .to_string()
-                .contains("more than the 1")
-        );
+        assert!(too_many
+            .into_ask(&cfg)
+            .unwrap_err()
+            .to_string()
+            .contains("more than the 1"));
     }
 
     #[test]

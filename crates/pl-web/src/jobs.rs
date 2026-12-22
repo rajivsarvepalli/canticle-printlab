@@ -11,7 +11,7 @@
 //! record file, which is where it lives for good.
 
 use pl_diagnose::Stage;
-use serde_json::{Value, json};
+use serde_json::{json, Value};
 use std::collections::{HashMap, VecDeque};
 use std::time::Instant;
 

@@ -11,13 +11,13 @@
 //! printers, their history, the file that is "downloaded", and what the model
 //! says. Every print in the history analyses the same bundled file.
 
-use crate::{Backend, Error, check_base_url, health_json, responses_url_of, settings_json};
+use crate::{check_base_url, health_json, responses_url_of, settings_json, Backend, Error};
 use pl_config::{Config, Overlay, Printer};
 use pl_diagnose::{Ask, Engine, OnStage, Report};
 use pl_printers::{GcodeFile, Health, PrintJob};
-use serde_json::{Value, json};
-use std::sync::RwLock;
+use serde_json::{json, Value};
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::RwLock;
 use std::time::Duration;
 
 /// The file every demo print "is".
@@ -513,12 +513,10 @@ impl Demo {
         v["overlay"] = json!({});
         v["overlay_path"] = json!("nowhere: the demo keeps settings in memory");
         v["config_file"] = Value::Null;
-        v["has_saved_settings"] = json!(
-            *self
-                .saved
-                .read()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-        );
+        v["has_saved_settings"] = json!(*self
+            .saved
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner));
         v
     }
 }
