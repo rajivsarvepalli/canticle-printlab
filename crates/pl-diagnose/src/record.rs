@@ -1,18 +1,7 @@
-//! Reading the record back.
-//!
-//! Every run is appended to one JSON Lines file ([`crate::record_to_disk`]).
-//! That file is the corpus the project exists to build, and it is also the only
-//! place a finished diagnosis lives once the page that asked for it is closed —
-//! a phone that locked mid-run, a tab that was refreshed. These two readers are
-//! what let a report be found again: the newest few as a list, and one by id.
+//! What a recorded report is reduced to: the row a list shows, and the text a
+//! search reads. [`crate::store`] keeps both beside the report.
 
 use serde_json::{json, Value};
-use std::io::{BufRead, BufReader, Read, Seek, SeekFrom};
-use std::path::Path;
-
-/// How much of the end of the record is read for the list of recent runs. A
-/// record line is ten to thirty kilobytes; this is a few hundred of them.
-const TAIL_BYTES: u64 = 8 * 1024 * 1024;
 
 /// The first sentence of a summary, without the sampling note appended to it.
 #[must_use]
@@ -50,8 +39,20 @@ pub fn row(rec: &Value) -> Option<Value> {
         "printer": rec.get("printer"),
         "file": rec.get("file"),
         "model": rec.get("model"),
+        "model_seconds": rec.get("model_seconds"),
         "headline": headline(d.get("summary").and_then(Value::as_str).unwrap_or_default()),
         "primary": d.pointer("/agreement/primary"),
+        // The other faults it named, for a row to say there was more than one.
+        "also": d.get("causes").and_then(Value::as_array).map(|a| {
+            let first = d.pointer("/agreement/primary").and_then(Value::as_str);
+            let mut names: Vec<&str> = Vec::new();
+            for f in a.iter().filter_map(|c| c.get("fault").and_then(Value::as_str)) {
+                if Some(f) != first && !names.contains(&f) {
+                    names.push(f);
+                }
+            }
+            names
+        }),
         "votes": d.pointer("/agreement/votes"),
         "usable": d.pointer("/agreement/usable"),
         "changes": d.get("changes").and_then(Value::as_array).map_or(0, Vec::len),
@@ -69,81 +70,73 @@ pub fn row(rec: &Value) -> Option<Value> {
     }))
 }
 
-/// The newest `limit` runs, newest first, as [`row`]s.
+/// What a search looks through, in lower case: the file, the printer, the
+/// filament, the model, the verdict and its causes, the changes, what the
+/// operator wrote, and the id.
 ///
-/// Only the end of the file is read: the list is of recent runs, and the
-/// record of a year of printing should not be parsed to draw five rows.
+/// Not the findings or the prompt's numbers. Every report on a file with walls
+/// mentions a wall, so a search over those would find everything.
 #[must_use]
-pub fn recent(path: &Path, limit: usize) -> Vec<Value> {
-    let Ok(mut file) = std::fs::File::open(path) else {
-        return Vec::new();
+pub fn search_text(rec: &Value) -> String {
+    let mut parts: Vec<String> = Vec::new();
+    let mut add = |v: Option<&Value>| {
+        if let Some(s) = v.and_then(Value::as_str).filter(|s| !s.trim().is_empty()) {
+            parts.push(s.to_string());
+        }
     };
-    let len = file.metadata().map(|m| m.len()).unwrap_or(0);
-    let start = len.saturating_sub(TAIL_BYTES);
-    if file.seek(SeekFrom::Start(start)).is_err() {
-        return Vec::new();
+    for at in [
+        "/id",
+        "/file",
+        "/printer",
+        "/model",
+        "/evidence/printer/label",
+        "/evidence/notes",
+        "/evidence/sliced_with/filament_profile",
+        "/evidence/sliced_with/filament_type",
+        "/evidence/source/filename",
+        "/evidence/source/message",
+    ] {
+        add(rec.pointer(at));
     }
-    let mut bytes = Vec::new();
-    if file.read_to_end(&mut bytes).is_err() {
-        return Vec::new();
-    }
-    let text = String::from_utf8_lossy(&bytes);
-    let mut lines: Vec<&str> = text.lines().collect();
-    if start > 0 && !lines.is_empty() {
-        // The read began mid-line; what is left of that line is not a record.
-        lines.remove(0);
-    }
-    lines
+    let d = rec.get("diagnosis");
+    // Without the note about sampling: it names every fault that was voted
+    // for, and the word "samples" in every report.
+    let summary = d
+        .and_then(|d| d.get("summary"))
+        .and_then(Value::as_str)
+        .map(|s| Value::from(s.split("\n\n[").next().unwrap_or(s)));
+    add(summary.as_ref());
+    let list = |key: &str| {
+        d.and_then(|d| d.get(key))
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default()
+    };
+    // A fault is `under_extrusion` in the record and "Under extrusion" on the
+    // page: found by either.
+    let mut faults: Vec<Value> = list("causes")
         .iter()
-        .rev()
-        .filter_map(|line| serde_json::from_str::<Value>(line).ok())
-        .filter_map(|rec| row(&rec))
-        .take(limit)
-        .collect()
-}
-
-/// One run by id. `None` when the record has no such run.
-#[must_use]
-pub fn find(path: &Path, id: &str) -> Option<Value> {
-    if id.is_empty() {
-        return None;
+        .filter_map(|c| c.get("fault").cloned())
+        .collect();
+    faults.extend(d.and_then(|d| d.pointer("/agreement/primary")).cloned());
+    for f in &faults {
+        add(Some(f));
+        let spaced = f.as_str().map(|s| Value::from(s.replace('_', " ")));
+        add(spaced.as_ref());
     }
-    let file = std::fs::File::open(path).ok()?;
-    let mut found = None;
-    for line in BufReader::new(file).lines() {
-        let Ok(line) = line else {
-            continue;
-        };
-        // A substring test first: parsing every line of a large record to find
-        // one of them is the slow way.
-        if !line.contains(id) {
-            continue;
+    for c in list("changes") {
+        for key in ["label", "key", "value_text", "current"] {
+            add(c.get(key));
         }
-        if let Ok(rec) = serde_json::from_str::<Value>(&line) {
-            if rec.get("id").and_then(Value::as_str) == Some(id) {
-                // Ids are unique; a later line with the same one would be a
-                // rewrite, and the later one is the one to show.
-                found = Some(rec);
-            }
-        }
+        let value = c.get("value").and_then(Value::as_f64);
+        add(value.map(|v| Value::from(v.to_string())).as_ref());
     }
-    found
+    parts.join("\n").to_lowercase()
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::io::Write;
-
-    fn scratch(name: &str) -> std::path::PathBuf {
-        std::env::temp_dir().join(format!(
-            "pl-record-{name}-{}-{}.jsonl",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map_or(0, |d| d.subsec_nanos())
-        ))
-    }
 
     fn rec(id: &str, file: &str) -> Value {
         json!({
@@ -153,6 +146,7 @@ mod tests {
             "diagnosis": {
                 "summary": "The nozzle oozed on every move. Lower the temperature first.\n\n[All 3 samples named stringing.]",
                 "changes": [{"label": "Nozzle temperature", "current": "280", "value": 260.0, "unit": "°C"}],
+                "causes": [{"fault": "stringing"}, {"fault": "blobs_and_zits"}],
                 "agreement": {"primary": "stringing", "votes": 3, "usable": 3}
             }
         })
@@ -172,51 +166,42 @@ mod tests {
     }
 
     #[test]
-    fn recent_runs_come_back_newest_first_and_a_torn_line_is_skipped() {
-        let path = scratch("recent");
-        let mut f = std::fs::File::create(&path).unwrap();
-        for i in 0..7 {
-            writeln!(
-                f,
-                "{}",
-                rec(&format!("diag-{i}"), &format!("part{i}.gcode"))
-            )
-            .unwrap();
-        }
-        writeln!(f, "{{\"id\": \"diag-torn\", \"diagnosis\": {{").unwrap();
-        drop(f);
-
-        let rows = recent(&path, 3);
-        assert_eq!(rows.len(), 3);
-        assert_eq!(rows[0]["id"], "diag-6", "newest first");
-        assert_eq!(rows[2]["id"], "diag-4");
-        assert_eq!(rows[0]["headline"], "The nozzle oozed on every move.");
-        assert_eq!(rows[0]["primary"], "stringing");
-        assert_eq!(rows[0]["findings"], 2);
-        assert_eq!(rows[0]["first_change"]["label"], "Nozzle temperature");
-        assert_eq!(rows[0]["first_change"]["value"], 260.0);
-        assert!(recent(&path, 50).len() == 7, "the torn line is not a run");
-        let _ = std::fs::remove_file(&path);
+    fn a_row_says_what_a_list_needs() {
+        let r = row(&rec("diag-6", "part.gcode")).unwrap();
+        assert_eq!(r["id"], "diag-6");
+        assert_eq!(r["headline"], "The nozzle oozed on every move.");
+        assert_eq!(r["primary"], "stringing");
+        assert_eq!(r["also"], json!(["blobs_and_zits"]));
+        assert_eq!(r["findings"], 2);
+        assert_eq!(r["first_change"]["label"], "Nozzle temperature");
+        assert_eq!(r["first_change"]["value"], 260.0);
+        assert!(row(&json!({"id": "x"})).is_none(), "no diagnosis, no row");
     }
 
     #[test]
-    fn a_run_is_found_by_its_id_and_only_by_its_id() {
-        let path = scratch("find");
-        let mut f = std::fs::File::create(&path).unwrap();
-        writeln!(f, "{}", rec("diag-1", "a.gcode")).unwrap();
-        // The id of another run appearing inside a record is not that run.
-        writeln!(f, "{}", rec("diag-2", "copy-of-diag-1.gcode")).unwrap();
-        drop(f);
-
-        assert_eq!(find(&path, "diag-1").unwrap()["file"], "a.gcode");
-        assert_eq!(
-            find(&path, "diag-2").unwrap()["file"],
-            "copy-of-diag-1.gcode"
+    fn a_search_reads_what_a_person_would_type_and_not_the_boilerplate() {
+        let mut r = rec("diag-6", "3_Cats_ASA.gcode");
+        r["evidence"]["notes"] = json!("Zits on the TEXT face");
+        r["evidence"]["sliced_with"] = json!({"filament_profile": "ERYONE ASA-CF"});
+        let t = search_text(&r);
+        for want in [
+            "3_cats_asa",
+            "zits on the text",
+            "blobs_and_zits",
+            "blobs and zits",
+            "eryone",
+            "nozzle temperature",
+            "260",
+            "oozed",
+            "voron",
+            "diag-6",
+        ] {
+            assert!(t.contains(want), "{want:?} is not in {t}");
+        }
+        assert!(
+            !t.contains("samples"),
+            "the sampling note is on every report"
         );
-        assert!(find(&path, "diag-3").is_none());
-        assert!(find(&path, "").is_none());
-        assert!(find(Path::new("/nonexistent/record.jsonl"), "diag-1").is_none());
-        assert!(recent(Path::new("/nonexistent/record.jsonl"), 5).is_empty());
-        let _ = std::fs::remove_file(&path);
+        assert!(!t.contains("limit_limits_nothing"));
     }
 }

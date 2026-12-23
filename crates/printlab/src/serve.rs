@@ -178,6 +178,49 @@ fn demo_cmd(args: &[String]) -> Result<(), String> {
         .map_err(|e| format!("bind {bind}: {e}"))
 }
 
+/// Whether only this computer can reach an address.
+fn on_loopback(bind: &str) -> bool {
+    ["127.", "localhost", "[::1]"]
+        .iter()
+        .any(|own| bind.starts_with(own))
+}
+
+/// `printlab reports export`: every kept report as JSON Lines, oldest first,
+/// for `grep`, for diffs and for whatever read the old record file.
+pub fn reports_cmd(args: &[String]) -> Result<(), String> {
+    if args.first().map(String::as_str) != Some("export") {
+        return Err("usage: printlab reports export [--record PATH] [--out FILE]".into());
+    }
+    let record = match flag(args, "--record") {
+        Some(path) => path,
+        None => registry_from_args(args)?
+            .config
+            .web
+            .record_path
+            .ok_or("recording is off, so there is nothing to export")?,
+    };
+    let path = pl_diagnose::store::store_path(std::path::Path::new(&record));
+    if !path.is_file() {
+        return Err(format!("no reports at {}", path.display()));
+    }
+    let store = pl_diagnose::store::Store::open_existing(&path).map_err(|e| e.to_string())?;
+    let n = match flag(args, "--out") {
+        Some(out) => {
+            let mut f = std::io::BufWriter::new(
+                std::fs::File::create(&out).map_err(|e| format!("write {out}: {e}"))?,
+            );
+            let n = store.export(&mut f).map_err(|e| e.to_string())?;
+            std::io::Write::flush(&mut f).map_err(|e| format!("write {out}: {e}"))?;
+            n
+        }
+        None => store
+            .export(&mut std::io::stdout().lock())
+            .map_err(|e| e.to_string())?,
+    };
+    eprintln!("{n} report(s)");
+    Ok(())
+}
+
 /// Bind the web service and serve until interrupted.
 pub fn serve_cmd(args: &[String]) -> Result<(), String> {
     if args.iter().any(|a| a == "--demo") {
@@ -217,6 +260,11 @@ pub fn serve_cmd(args: &[String]) -> Result<(), String> {
     for missing in cfg.unconfigured() {
         outln!("  note: {missing}");
     }
+    if !on_loopback(&cfg.web.bind) {
+        outln!(
+            "  note: there is no sign-in. Anyone who can reach this address can start the prints you allow, change settings and delete reports"
+        );
+    }
     if reg.has_saved() {
         outln!(
             "  note: settings saved from the console override the file and the environment ({}); clear them in Settings",
@@ -231,7 +279,13 @@ pub fn serve_cmd(args: &[String]) -> Result<(), String> {
     let dir = static_dir(args);
     runtime
         .block_on(async {
-            let app = with_static(App::new(Live::new(reg)), dir);
+            let live = Live::new(reg);
+            // Now, and not at the first request: an old record is read in
+            // here, and a folder that cannot be written is said here.
+            if let Err(e) = live.open_reports() {
+                eprintln!("warning: reports cannot be kept: {e}");
+            }
+            let app = with_static(App::new(live), dir);
             if let Err(e) = pl_web::serve(app).await {
                 eprintln!("error: bind {}: {e}", cfg.web.bind);
                 return Err(());

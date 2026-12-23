@@ -61,6 +61,14 @@ pub enum Error {
         /// The keys that *were* there, so the mismatch is obvious.
         keys: String,
     },
+    /// The answer hit the token cap before it was finished.
+    #[error("the answer was cut off at {cap} tokens, {thought} of them spent thinking; raise the longest answer in Settings")]
+    CutOff {
+        /// `max_output_tokens` as it was sent.
+        cap: u32,
+        /// Tokens the model spent on reasoning rather than the answer.
+        thought: u64,
+    },
     /// The reply was not valid JSON at all, or the server is speaking a
     /// different API than configured.
     #[error("llm reply was not usable JSON: {detail}")]
@@ -186,16 +194,29 @@ impl Llm for ResponsesApi {
             detail: format!("{e}: {}", trim(&text)),
         })?;
         // A server that answers 200 with `{"error": ...}` in the body is common
-        // enough with proxies in front of llama.cpp to be worth checking. But it
-        // has to be an error, not merely the key: several OpenAI-compatible
-        // servers always send `"error": null` on success, and reading presence as
-        // failure throws away every good answer — which is what "0 of 3 samples
-        // usable: llm returned 200 … null" was.
-        if let Some(err) = reported_failure(&reply) {
+        // enough with proxies in front of llama.cpp to be worth checking.
+        // `"error": null` is the documented shape of a reply with no error.
+        if let Some(err) = reply.get("error").filter(|e| !e.is_null()) {
             return Err(Error::Status {
                 status: 200,
                 url,
                 body: trim(&err.to_string()),
+            });
+        }
+        // An answer cut off at the token cap is half a JSON object at best, and
+        // with a model that thinks first, nothing at all.
+        if reply
+            .pointer("/incomplete_details/reason")
+            .and_then(Value::as_str)
+            == Some("max_output_tokens")
+        {
+            let thought = reply
+                .pointer("/usage/output_tokens_details/reasoning_tokens")
+                .and_then(Value::as_u64)
+                .unwrap_or(0);
+            return Err(Error::CutOff {
+                cap: self.cfg.max_output_tokens,
+                thought,
             });
         }
         extract_text(&reply).ok_or_else(|| Error::NoText {
@@ -206,12 +227,6 @@ impl Llm for ResponsesApi {
     fn model(&self) -> &str {
         &self.cfg.model
     }
-}
-
-/// A 200 whose body carries a real error. An explicit JSON `null` means "none":
-/// the field's presence is not the signal, its value is.
-fn reported_failure(reply: &Value) -> Option<&Value> {
-    reply.get("error").filter(|e| !e.is_null())
 }
 
 /// What a scripted model does on one call.

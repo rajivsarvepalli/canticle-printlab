@@ -39,6 +39,11 @@
     }
   ],
 
+  "$comment_filaments": "What a filament's maker says, from the spool or its data sheet. A G-code file does not carry it. `name` is the slicer's profile name or enough of it.",
+  "filaments": [
+    { "name": "ERYONE ASA-CF", "nozzle_temp_c": 260, "max_speed_mm_s": 100 }
+  ],
+
   "llm": {
     "$comment": "Any OpenAI-compatible Responses API. llama.cpp's llama-server, Ollama (http://host:11434/v1), LM Studio (:1234), vLLM, or a gateway. Give the base URL; printlab appends /responses.",
     "base_url": "http://192.168.1.90:8000/v1",
@@ -64,7 +69,7 @@
     "max_images": 6,
     "max_image_bytes": 8388608,
     "max_gcode_bytes": 67108864,
-    "$comment_record": "Every diagnosis is appended here as one JSON line. That file is the eval corpus this project exists to build: true causes you set yourself, matched against what the pipeline said.",
+    "$comment_record": "Reports are kept in a SQLite file beside this path, with the same name and .db; a .jsonl record found here is read in once. `printlab reports export` writes them out as JSON lines, which is the eval corpus this project exists to build: true causes you set yourself, matched against what the pipeline said.",
     "record_path": "data/diagnoses.jsonl",
     "$comment_save_images": "Off by default: photos of your workshop are your business. Turn it on to keep the corpus reproducible.",
     "save_images": false

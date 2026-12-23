@@ -7,7 +7,7 @@
 
 use crate::{flag, out, outln, serve::config_from_args};
 use pl_config::Config;
-use pl_diagnose::{digest, Ask, Engine, Image};
+use pl_diagnose::{study_with, Ask, Engine, Image};
 use pl_llm::ResponsesApi;
 use pl_printers::Http;
 use std::io::Read;
@@ -130,7 +130,13 @@ pub fn diagnose_cmd(args: &[String]) -> Result<(), String> {
     // without spending a minute on a GPU.
     if args.iter().any(|a| a == "--no-llm") {
         let printer = flag(args, "--printer").and_then(|n| cfg.printer(&n));
-        let mut ev = digest(&program, printer, ceiling_for(args, &cfg, printer));
+        let mut ev = study_with(
+            &program,
+            printer,
+            ceiling_for(args, &cfg, printer),
+            |profile| cfg.filament_for(profile),
+        )
+        .evidence;
         ev.notes = flag(args, "--notes");
         ev.image_count = images.len();
         ev.images_delivered = cfg.llm.send_images && !images.is_empty();

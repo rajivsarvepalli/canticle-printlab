@@ -109,6 +109,7 @@ fn suggestion(fault: &str, conf: f64, metric: &str, pred: f64) -> String {
 
 fn config(samples: usize) -> Config {
     Config {
+        filaments: vec![],
         printers: vec![Printer {
             name: "voron".into(),
             label: Some("Voron 2.4".into()),

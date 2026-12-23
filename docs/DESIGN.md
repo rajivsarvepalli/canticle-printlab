@@ -180,8 +180,8 @@ testable without a camera.
    front door went first — `pl-orca` + `pl-llm` + `pl-diagnose` + `pl-web`, a
    single-shot diagnosis from a photo and the real file
    ([`SERVICE.md`](SERVICE.md)). It ships constrained and sampled rather than
-   open-ended, and every run appends a labelled-in-waiting line to
-   `data/diagnoses.jsonl`.
+   open-ended, and every run keeps a labelled-in-waiting report in
+   `data/diagnoses.db`.
 3. Pixel→mm + line-width/flow reader. Still the missing number: without it the
    pipeline reasons about what the file asked for, not what the print achieved.
 4. Fault-injection corpus generation + ledger. Now you have a metric — and step 2

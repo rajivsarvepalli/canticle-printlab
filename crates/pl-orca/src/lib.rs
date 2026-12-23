@@ -47,6 +47,9 @@ pub enum Scope {
     Process,
     /// Printer settings — the machine. Retraction, motion limits.
     Machine,
+    /// The plate itself: where the parts sit. Done with the mouse on the
+    /// Prepare tab, and kept in no profile.
+    Plate,
     /// Not editable in OrcaSlicer at all: a Klipper `[printer]` concept, or a
     /// physical fact. Rendered as advice with a location instead of a field.
     External,
@@ -60,6 +63,7 @@ impl Scope {
             Self::Filament => "Filament settings",
             Self::Process => "Process",
             Self::Machine => "Printer settings",
+            Self::Plate => "Prepare tab",
             Self::External => "printer.cfg / hardware",
         }
     }
@@ -71,6 +75,7 @@ impl Scope {
             Self::Filament => "the edit icon beside the filament, on the Prepare tab",
             Self::Process => "the Process panel on the Prepare tab, with Advanced switched on",
             Self::Machine => "the edit icon beside the printer, on the Prepare tab",
+            Self::Plate => "the 3D view on the Prepare tab",
             Self::External => "outside the slicer",
         }
     }
@@ -82,6 +87,7 @@ impl Scope {
             Self::Filament => "per-filament: the fix follows this spool to any printer",
             Self::Process => "per-print: the fix follows this model, not the material",
             Self::Machine => "per-printer: affects every print on this machine",
+            Self::Plate => "per-plate: where the parts sit, not a value in a profile",
             Self::External => "outside the slicer: Klipper config or the machine itself",
         }
     }
@@ -280,7 +286,7 @@ impl Setting {
     /// decides which one is in force.
     #[must_use]
     pub fn config_key(&self, get: &dyn Fn(&str) -> Option<String>) -> Option<String> {
-        if self.scope == Scope::External {
+        if matches!(self.scope, Scope::External | Scope::Plate) {
             return None;
         }
         if self.key != "bed_temperature" {
@@ -948,6 +954,14 @@ pub fn catalog() -> Vec<Setting> {
             "Where each perimeter loop starts and ends. `aligned` puts the scars on one line; `back` hides them; `random` scatters them into a texture.",
         ),
         choice(
+            "part_placement",
+            "Where the parts sit",
+            Plate,
+            "The plate",
+            &["side by side", "spread out"],
+            "Parts in the corners of the bed mean a trip across it on every layer, and the nozzle oozes on each. Side by side, a trip is one part wide. Not a profile setting: drag the parts together, or use Arrange.",
+        ),
+        choice(
             "print_sequence",
             "Print sequence",
             Process,
@@ -1325,6 +1339,8 @@ fn alias(want: &str) -> String {
         "avoid_crossing_walls" | "avoid_crossing_wall" | "avoid_crossing_perimeters" => {
             "reduce_crossing_wall"
         }
+        "placement" | "arrangement" | "part_arrangement" | "object_placement"
+        | "plate_arrangement" => "part_placement",
         "infill_pattern" | "fill_pattern" => "sparse_infill_pattern",
         "infill_density" | "fill_density" => "sparse_infill_density",
         "infill_speed" => "sparse_infill_speed",
@@ -1512,7 +1528,11 @@ mod tests {
                     "{} resolves to {key:?}, which OrcaSlicer does not write",
                     s.key
                 ),
-                None => assert_eq!(s.scope, Scope::External, "{} has no key", s.key),
+                None => assert!(
+                    matches!(s.scope, Scope::External | Scope::Plate),
+                    "{} has no key",
+                    s.key
+                ),
             }
         }
     }

@@ -275,6 +275,32 @@ curl -fsS "http://127.0.0.1:${DEMO_PORT}/api/reports" | grep -q '"first_change"'
 kill $DEMO_SERVER 2>/dev/null || true
 rm -rf "$DEMO_DIR" /tmp/printlab-demo.out
 
+echo "reports: an old record is read in, searched, exported, and a deleted one is gone"
+REC_DIR=$(mktemp -d /tmp/printlab-rec-XXXXXX)
+REC_PORT=$((PORT + 13))
+line() { printf '{"id":"diag-smoke-%s","at":"2026-12-2%sT10:00:00Z","printer":"%s","file":"%s","model":"m","evidence":{},"diagnosis":{"summary":"Strings.","causes":[],"changes":[],"rejected":[],"cannot_tell_apart":[],"measurements_needed":[],"agreement":{"requested":1,"usable":1,"primary":"stringing","votes":1,"fraction":1.0,"per_sample":["stringing"]}}}\n' "$@"; }
+{ line 1 1 voron cats.gcode; line 2 2 mini benchy.gcode; } > "$REC_DIR/diagnoses.jsonl"
+( cd "$REC_DIR" && exec env PRINTLAB_SETTINGS="$REC_DIR/settings.json" PRINTLAB_RECORD="$REC_DIR/diagnoses.jsonl" \
+    PRINTLAB_BIND="127.0.0.1:${REC_PORT}" "$BIN_ABS" serve >/tmp/printlab-rec.log 2>&1 ) &
+REC_SERVER=$!
+trap 'kill $SERVER $EMPTY_SERVER $DEMO_SERVER $REC_SERVER 2>/dev/null || true; rm -rf "$SETTINGS" "$EMPTY" "$DEMO_DIR" "$REC_DIR"' EXIT
+for _ in $(seq 1 50); do
+    curl -fsS "http://127.0.0.1:${REC_PORT}/healthz" >/dev/null 2>&1 && break
+    sleep 0.1
+done
+REC="http://127.0.0.1:${REC_PORT}/api/reports"
+curl -fsS "$REC?q=CATS&printer=voron" | grep -q '"total":1'
+code=$(curl -s -o /dev/null -w '%{http_code}' -X DELETE -H 'Origin: http://elsewhere.example' "$REC/diag-smoke-1")
+[ "$code" = "403" ] || { echo "  FAIL: another website could delete a report -> $code"; exit 1; }
+curl -fsS -X DELETE "$REC/diag-smoke-1" | grep -q 'diag-smoke-1'
+[ "$($BIN_ABS reports export --record "$REC_DIR/diagnoses.jsonl" 2>/dev/null | grep -c '"id"')" = "1" ] \
+    || { echo "  FAIL: the export is not the one report left"; exit 1; }
+if grep -q -a 'cats.gcode' "$REC_DIR"/diagnoses.*; then
+    echo "  FAIL: a deleted report is still on the disk"; exit 1
+fi
+kill $REC_SERVER 2>/dev/null || true
+rm -rf "$REC_DIR"
+
 echo "serve: bad input is refused before a model call"
 code=$(curl -s -o /dev/null -w '%{http_code}' -X POST "http://127.0.0.1:${PORT}/api/diagnose" \
     -H 'content-type: application/json' -d '{"gcode":"G1 X1 F600","images":[{"name":"x.pdf","data":"JVBERi0xLjQ="}]}')

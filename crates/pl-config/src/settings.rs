@@ -23,7 +23,7 @@
 //! means leave it alone. That three-way distinction is the reason this is a patch
 //! type rather than `Config` itself.
 
-use crate::{Config, Error, Printer};
+use crate::{Config, Error, Filament, Printer};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::BTreeSet;
@@ -72,6 +72,14 @@ pub struct Overlay {
     /// set, because a partial list is never what "save" should mean.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub printers: Option<Vec<Printer>>,
+    /// Printers whose measured ceiling curve is to be removed. An instruction,
+    /// not a setting: a curve that is merely not sent is kept, so taking one
+    /// away has to be said. Never written to the file.
+    #[serde(default, skip_serializing)]
+    pub clear_curves: Vec<String>,
+    /// Replaces the whole filament list when present, like the printers.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub filaments: Option<Vec<Filament>>,
     /// The model endpoint.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub llm: Option<LlmPatch>,
@@ -91,6 +99,9 @@ impl Overlay {
     pub fn apply(&self, cfg: &mut Config) {
         if let Some(printers) = &self.printers {
             cfg.printers = printers.clone();
+        }
+        if let Some(filaments) = &self.filaments {
+            cfg.filaments = filaments.clone();
         }
         let Some(llm) = &self.llm else {
             return;
@@ -144,7 +155,11 @@ impl Overlay {
     pub fn carry_over(&mut self, current: &Config) {
         if let Some(printers) = &mut self.printers {
             for p in printers {
+                let bare = self.clear_curves.contains(&p.name) && p.flow_ceiling_curve.is_empty();
                 keep_unsent(p, current.printer(&p.name));
+                if bare {
+                    p.flow_ceiling_curve.clear();
+                }
             }
         }
     }
@@ -238,6 +253,7 @@ pub fn env_var_for(path: &str) -> Option<&'static str> {
 /// for. Everything else stays deployment configuration.
 pub const KNOWN_PATHS: &[&str] = &[
     "printers",
+    "filaments",
     "llm.base_url",
     "llm.model",
     "llm.api_key",
@@ -494,6 +510,9 @@ impl Registry {
         let mut merged = self.overlay.clone();
         if patch.printers.is_some() {
             merged.printers = patch.printers;
+        }
+        if patch.filaments.is_some() {
+            merged.filaments = patch.filaments;
         }
         if let Some(llm) = patch.llm {
             let cur = merged.llm.get_or_insert_with(LlmPatch::default);
@@ -969,6 +988,19 @@ mod tests {
             "not sent, kept"
         );
         assert_eq!(kept.flow_ceiling_curve.len(), 2, "not sent, kept");
+        // Said out loud, the curve goes, and the instruction is not stored.
+        let mut gone = reg.config.printers[0].clone();
+        gone.flow_ceiling_curve.clear();
+        let mut clear = Overlay {
+            printers: Some(vec![gone]),
+            clear_curves: vec![reg.config.printers[0].name.clone()],
+            ..Overlay::default()
+        };
+        assert!(!serde_json::to_string(&clear)
+            .unwrap()
+            .contains("clear_curves"));
+        clear.carry_over(&reg.config);
+        assert!(clear.printers.unwrap()[0].flow_ceiling_curve.is_empty());
         assert_eq!(kept.filament_diameter_mm, 2.85);
 
         // An empty key is the way to remove one, and a typed one replaces it.
@@ -1087,8 +1119,7 @@ mod tests {
         assert!(parsed.api_key.is_none(), "absent, not empty");
         let full = Overlay {
             llm: Some(parsed),
-            printers: None,
-            comment: None,
+            ..Overlay::default()
         };
         assert_eq!(
             full.paths().into_iter().collect::<Vec<_>>().join(","),
@@ -1107,6 +1138,7 @@ mod tests {
         // saving one field must not silently reset another.
         let cfg = Config {
             printers: base().printers,
+            filaments: vec![],
             llm: Llm {
                 base_url: "http://l/v1".into(),
                 model: "m".into(),

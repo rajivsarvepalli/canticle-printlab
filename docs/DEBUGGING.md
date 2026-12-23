@@ -61,7 +61,10 @@ over empty space: 197 of 221 mm on one of them had no plastic below.
 
 **In printlab.** This is `pl_diagnose::findings`. Each comparison is code, so it
 happens the same way every time, and its result is a sentence with the numbers
-in it. The page shows them under *What the file shows*.
+in it. The page shows them under *What the file shows*. Two of these limits are not
+in the file, and a person has to supply them: what the hotend melts, and what the
+filament's maker says. Until the first is measured, a flow above it is a question
+and not a fault, and it cannot put under-extrusion first.
 
 ## 3. Split the symptom before explaining it
 

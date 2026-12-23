@@ -146,6 +146,14 @@ impl FlowReport {
     /// The headline sentence a human (or a model) should read first.
     #[must_use]
     pub fn summary(&self) -> String {
+        self.summary_against(true)
+    }
+
+    /// [`FlowReport::summary`], against a ceiling that was measured or one that
+    /// was not. Moves over an assumed number show that the number matters, not
+    /// that the hotend is at fault.
+    #[must_use]
+    pub fn summary_against(&self, measured: bool) -> String {
         if !self.has_violations() {
             return format!(
                 "flow within ceiling: max {:.1} mm³/s against {:.1} mm³/s over {} extruding moves",
@@ -160,9 +168,10 @@ impl FlowReport {
             None => String::new(),
         };
         format!(
-            "{} moves ({}%) exceed the melt ceiling in force, worst {:.1} mm³/s against {:.1} mm³/s at layer {}{}{span}: a melt-limit fault, not a mechanical one",
+            "{} moves ({}%) exceed the {} in force, worst {:.1} mm³/s against {:.1} mm³/s at layer {}{}{span}: {}",
             self.violating_moves,
             (self.violation_rate * 100.0).round(),
+            if measured { "melt ceiling" } else { "ASSUMED melt ceiling" },
             self.over_mm3_s,
             self.over_ceiling_mm3_s,
             self.over_layer + 1,
@@ -170,6 +179,11 @@ impl FlowReport {
                 .filter(|f| *f != Feature::Unknown)
                 .map(|f| format!(" in {}", f.label().to_lowercase()))
                 .unwrap_or_default(),
+            if measured {
+                "a melt-limit fault, not a mechanical one"
+            } else {
+                "whether this hotend can melt that is not known until its ceiling is measured"
+            },
         )
     }
 }
@@ -543,6 +557,19 @@ mod tests {
         let mut t = Tally::new(&curve, Some(240.0));
         t.command(&crate::parse_line("M104 S0").unwrap());
         assert_eq!(t.temp_c, Some(240.0));
+    }
+
+    #[test]
+    fn over_a_ceiling_nobody_measured_is_not_a_fault_found() {
+        let prog = "G90\nG92 E0\nG1 X10 E2.5 F1200\n";
+        let r = analyze(prog, &Extruder::default(), &FlowCeiling::flat(5.0));
+        let text = r.summary_against(false);
+        assert!(
+            text.contains("ASSUMED") && text.contains("not known"),
+            "{text}"
+        );
+        assert!(!text.contains("fault"), "{text}");
+        assert_eq!(r.summary(), r.summary_against(true));
     }
 
     #[test]

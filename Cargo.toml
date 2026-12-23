@@ -19,6 +19,9 @@ axum = { version = "0.8", features = ["multipart"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 base64 = "0.23"
+# SQLite compiled in, so the image needs no library and the file format is the
+# one this version was tested with.
+rusqlite = { version = "0.37", features = ["bundled"] }
 time = { version = "0.3", features = ["formatting", "parsing", "macros", "std"] }
 
 pl-gcode = { path = "crates/pl-gcode" }

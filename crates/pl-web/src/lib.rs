@@ -9,9 +9,11 @@
 //! assert on status codes and JSON shapes with a fake printer and a fake model.
 //!
 //! There is no authentication. This is a LAN tool: it will happily read your
-//! file list and start your printer if you let it. Keep it on your network, or
-//! put a reverse proxy with auth in front of it — the docs show the compose
-//! settings for both.
+//! file list, delete your reports and start your printer if you let it. Keep it
+//! on your network, or put a reverse proxy with auth in front of it — the docs
+//! show the compose settings for both. What it does refuse is a change asked
+//! for by another website's page in a browser on that network
+//! ([`same_site_only`]).
 
 pub mod demo;
 pub mod jobs;
@@ -19,12 +21,13 @@ pub mod jobs;
 use axum::extract::{DefaultBodyLimit, Multipart, Path, Query, State};
 use axum::http::{header, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
-use axum::routing::{get, post};
+use axum::routing::{delete, get, post};
 use axum::{Json, Router};
 use base64::Engine as _;
 use jobs::{Jobs, Outcome};
 use pl_config::Config;
 use pl_config::{Overlay, Registry};
+use pl_diagnose::store::{self, Page, Query as ReportQuery, Store};
 use pl_diagnose::{Ask, Engine, Image, OnStage, PrintSource, Report, Stage};
 use pl_llm::ResponsesApi;
 use pl_printers::{GcodeFile, Health};
@@ -158,10 +161,16 @@ pub trait Backend: Send + Sync + 'static {
         on: OnStage<'a>,
     ) -> impl std::future::Future<Output = Result<Report, pl_diagnose::Error>> + Send;
 
-    /// The newest runs in the record, newest first, as list rows. Empty when
-    /// nothing is recorded.
-    fn reports(&self, _limit: usize) -> Vec<Value> {
-        Vec::new()
+    /// A page of the kept reports. `None` when nothing is kept: the service
+    /// then answers from the few it has in memory.
+    fn reports(&self, _q: &ReportQuery) -> Option<Result<Page, Error>> {
+        None
+    }
+
+    /// Delete kept reports for good; the ids that were there. Only called with
+    /// reports a person picked.
+    fn delete_reports(&self, _ids: &[String]) -> Result<Vec<String>, Error> {
+        Ok(Vec::new())
     }
 
     /// One recorded run, as the diagnose route returned it.
@@ -269,6 +278,9 @@ pub struct Live {
     registry: std::sync::Arc<std::sync::RwLock<Registry>>,
     /// One client for everything: a snapshot rebuild must not rebuild the pool.
     http: reqwest::Client,
+    /// The kept reports, opened when first needed and tried again after a
+    /// failure: a folder that cannot be written may be put right while it runs.
+    store: Mutex<Option<Arc<Store>>>,
 }
 
 impl Live {
@@ -282,7 +294,40 @@ impl Live {
                 .connect_timeout(std::time::Duration::from_secs(5))
                 .build()
                 .unwrap_or_default(),
+            store: Mutex::new(None),
         }
+    }
+
+    /// The kept reports. `Ok(None)` when recording is off.
+    fn store(&self) -> Result<Option<Arc<Store>>, Error> {
+        let Some(path) = self.registry().config.web.record_path.clone() else {
+            return Ok(None);
+        };
+        let mut held = self
+            .store
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(store) = &*held {
+            return Ok(Some(Arc::clone(store)));
+        }
+        let (store, got) = Store::open(std::path::Path::new(&path)).map_err(kept)?;
+        if got != store::Imported::default() {
+            tracing::info!(
+                added = got.added,
+                already_there = got.known,
+                unreadable = got.unreadable,
+                "read the old record {path} in; it is kept beside the store as {path}.imported"
+            );
+        }
+        let store = Arc::new(store);
+        *held = Some(Arc::clone(&store));
+        Ok(Some(store))
+    }
+
+    /// Open the kept reports now rather than at the first request, reading an
+    /// old record in if there is one. The problem, in words, if it cannot.
+    pub fn open_reports(&self) -> Result<(), String> {
+        self.store().map(|_| ()).map_err(|e| e.to_string())
     }
 
     /// Build from a bare config, with no overlay on disk. Tests and one-shot CLI
@@ -331,26 +376,47 @@ impl Live {
 impl Backend for Live {
     async fn diagnose(&self, ask: &Ask, on: OnStage<'_>) -> Result<Report, pl_diagnose::Error> {
         let snap = self.snapshot();
-        let report = snap.engine().diagnose_with(ask, on).await?;
-        // A failed record must not cost the user their answer.
-        let cfg = &snap.cfg;
-        if let Err(e) = pl_diagnose::record_to_disk(cfg, &report, &ask.images) {
-            tracing::warn!(error = %e, "could not append to the diagnosis record");
+        let mut report = snap.engine().diagnose_with(ask, on).await?;
+        let photos = if snap.cfg.web.save_images {
+            pl_diagnose::photo_files(&ask.images)
+        } else {
+            Vec::new()
+        };
+        // A failed save must not cost the user their answer, and must not pass
+        // for a save either.
+        let saved = self.store().and_then(|store| match store {
+            Some(store) => store
+                .add(&report.record(&ask.images), &photos)
+                .map_err(kept),
+            None => Ok(()),
+        });
+        if let Err(e) = saved {
+            tracing::warn!(error = %e, "could not save a report");
+            report.warnings.push(format!(
+                "this report could not be saved, so it is gone when the service restarts: {e}"
+            ));
         }
         Ok(report)
     }
 
-    fn reports(&self, limit: usize) -> Vec<Value> {
-        match self.registry().config.web.record_path.as_deref() {
-            Some(path) => pl_diagnose::record::recent(std::path::Path::new(path), limit),
-            None => Vec::new(),
+    fn reports(&self, q: &ReportQuery) -> Option<Result<Page, Error>> {
+        match self.store() {
+            Ok(None) => None,
+            Ok(Some(store)) => Some(store.list(q).map_err(kept)),
+            Err(e) => Some(Err(e)),
         }
     }
 
     fn report(&self, id: &str) -> Option<Value> {
-        let path = self.registry().config.web.record_path.clone()?;
-        let rec = pl_diagnose::record::find(std::path::Path::new(&path), id)?;
+        let rec = self.store().ok()??.get(id).ok()??;
         Report::from_record(&rec).map(|r| r.to_json())
+    }
+
+    fn delete_reports(&self, ids: &[String]) -> Result<Vec<String>, Error> {
+        match self.store()? {
+            Some(store) => store.delete(ids).map_err(kept),
+            None => Ok(Vec::new()),
+        }
     }
 
     async fn health_one(&self, name: &str) -> Result<Health, Error> {
@@ -566,6 +632,12 @@ impl Backend for Live {
     }
 }
 
+/// A failure of the report store as the API says it.
+#[allow(clippy::needless_pass_by_value)]
+fn kept(e: store::Error) -> Error {
+    Error::Record(e.to_string())
+}
+
 /// Most job-history records a text search will page through.
 const HISTORY_SEARCH_MAX: usize = 200;
 
@@ -610,6 +682,16 @@ fn responses_url_of(base: &str) -> String {
     }
 }
 
+/// The file the reports are kept in, or null when they are not.
+fn kept_in(cfg: &Config) -> Option<String> {
+    let path = cfg.web.record_path.as_deref()?;
+    Some(
+        store::store_path(std::path::Path::new(path))
+            .display()
+            .to_string(),
+    )
+}
+
 /// The config as JSON for the console: printers, model, limits — no secrets.
 pub fn settings_json(cfg: &Config) -> Value {
     json!({
@@ -631,6 +713,7 @@ pub fn settings_json(cfg: &Config) -> Value {
             "allow_print_start": p.allow_print_start,
             "api_key_set": p.api_key.is_some(),
         })).collect::<Vec<_>>(),
+        "filaments": cfg.filaments,
         "llm": {
             "base_url": cfg.llm.base_url,
             "model": cfg.llm.model,
@@ -649,7 +732,7 @@ pub fn settings_json(cfg: &Config) -> Value {
             "max_images": cfg.web.max_images,
             "max_image_bytes": cfg.web.max_image_bytes,
             "max_gcode_bytes": cfg.web.max_gcode_bytes,
-            "record_path": cfg.web.record_path,
+            "record_path": kept_in(cfg),
             "save_images": cfg.web.save_images,
         },
         "version": env!("CARGO_PKG_VERSION"),
@@ -704,17 +787,17 @@ impl<B: Backend> App<B> {
 
     /// A place for one more diagnosis, or the reason there is none.
     fn slot(&self) -> Result<Slot, Error> {
-        // Increment, then hand the ticket back if the room was already full:
-        // `fetch_update` is deprecated on current stable, and this form reads
-        // better anyway — the limit is a soft reservation, never a torn count.
-        let prev = self.in_flight.fetch_add(1, Ordering::AcqRel);
-        if prev < MAX_DIAGNOSES {
-            return Ok(Slot(Arc::clone(&self.in_flight)));
+        let taken = self
+            .in_flight
+            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |n| {
+                (n < MAX_DIAGNOSES).then_some(n + 1)
+            });
+        match taken {
+            Ok(_) => Ok(Slot(Arc::clone(&self.in_flight))),
+            Err(_) => Err(Error::Busy(format!(
+                "{MAX_DIAGNOSES} diagnoses are running already; start this one when one of them is done"
+            ))),
         }
-        self.in_flight.fetch_sub(1, Ordering::Release);
-        Err(Error::Busy(format!(
-            "{MAX_DIAGNOSES} diagnoses are running already; start this one when one of them is done"
-        )))
     }
 
     /// One of the page's files: from the directory when one was given and has
@@ -727,6 +810,40 @@ impl<B: Backend> App<B> {
             }
         }
         embedded.into()
+    }
+}
+
+/// Refuse a change that another website's page asked for.
+///
+/// With no sign-in, the only thing between a page on the internet and this
+/// service is the browser of someone on this network who has it open. Browsers
+/// say where a request comes from; one that says "somewhere else" is refused.
+/// A request with neither header is not from a browser's page: `curl`, a
+/// Klipper macro.
+async fn same_site_only(req: axum::extract::Request, next: axum::middleware::Next) -> Response {
+    if req.method().is_safe() || from_own_page(req.headers()) {
+        return next.run(req).await;
+    }
+    Error::Forbidden(
+        "this request came from another website's page; only this service's own page may change things"
+            .into(),
+    )
+    .into_response()
+}
+
+fn from_own_page(headers: &axum::http::HeaderMap) -> bool {
+    let head = |name: &str| headers.get(name).and_then(|v| v.to_str().ok());
+    match (head("sec-fetch-site"), head("origin")) {
+        // Sent over https and to localhost, and right behind any proxy.
+        (Some(site), _) => matches!(site, "same-origin" | "none"),
+        (None, Some(origin)) => {
+            let from = origin.split_once("://").map_or("", |(_, host)| host);
+            [head("host"), head("x-forwarded-host")]
+                .into_iter()
+                .flatten()
+                .any(|host| host.eq_ignore_ascii_case(from))
+        }
+        (None, None) => true,
     }
 }
 
@@ -796,9 +913,14 @@ pub fn router<B: Backend>(app: App<B>) -> Router {
         .route("/api/jobs", post(job_start))
         .route("/api/jobs/{id}", get(job_get))
         .route("/api/reports", get(reports_route))
-        .route("/api/reports/{id}", get(report_route))
+        .route("/api/reports/delete", post(reports_delete))
+        .route(
+            "/api/reports/{id}",
+            get(report_route).merge(delete(report_delete)),
+        )
         .fallback(not_found)
         .layer(DefaultBodyLimit::max(limit))
+        .layer(axum::middleware::from_fn(same_site_only))
         .layer(axum::middleware::from_fn(harden))
         .with_state(app)
 }
@@ -919,6 +1041,7 @@ async fn config_route<B: Backend>(State(app): State<App<B>>) -> Json<Value> {
         .collect();
     Json(json!({
         "printers": printers,
+        "filaments": cfg.filaments,
         "llm": {
             "model": cfg.llm.model,
             "base_url": cfg.llm.base_url(),
@@ -934,7 +1057,7 @@ async fn config_route<B: Backend>(State(app): State<App<B>>) -> Json<Value> {
             "max_image_bytes": cfg.web.max_image_bytes,
             "max_gcode_bytes": cfg.web.max_gcode_bytes,
         },
-        "recording": cfg.web.record_path,
+        "recording": kept_in(&cfg),
         "ready": cfg.ready(),
         "missing": cfg.unconfigured(),
         "demo": app.backend.demo(),
@@ -1071,7 +1194,7 @@ async fn doctor<B: Backend>(State(app): State<App<B>>) -> Json<Value> {
             "error": llm.as_ref().err(),
         },
         "prompt": evidence,
-        "record": cfg.web.record_path,
+        "record": kept_in(&cfg),
     }))
 }
 
@@ -1369,38 +1492,105 @@ async fn job_get<B: Backend>(
         })
 }
 
+/// Most reports one request lists or deletes.
+const REPORTS_AT_ONCE: usize = 100;
+
 #[derive(Deserialize)]
 struct ReportsQuery {
-    /// How many runs to list. Default 10.
+    /// How many reports to list. Default 10, at most [`REPORTS_AT_ONCE`].
     #[serde(default)]
     limit: Option<usize>,
+    /// How many to pass over: the ones already shown.
+    #[serde(default)]
+    offset: Option<usize>,
+    /// Words that must all appear, or a date.
+    #[serde(default)]
+    q: Option<String>,
+    /// Only this printer's. Given and empty: the ones made with no printer.
+    #[serde(default)]
+    printer: Option<String>,
+    /// The reader's clock, minutes east of UTC, for a date in `q`.
+    #[serde(default)]
+    tz: Option<i64>,
 }
 
-/// The newest runs, newest first: the ones this process produced, and the ones
-/// in the record from before it started.
+/// The kept reports, newest first: searched, filtered, a page at a time.
 async fn reports_route<B: Backend>(
     State(app): State<App<B>>,
     Query(q): Query<ReportsQuery>,
-) -> Json<Value> {
-    let limit = q.limit.unwrap_or(10).clamp(1, 50);
-    let mut rows: Vec<Value> = app
-        .jobs()
-        .reports()
-        .into_iter()
-        .filter_map(pl_diagnose::record::row)
-        .collect();
-    for row in app.backend.reports(limit) {
-        if !rows.iter().any(|r| r["id"] == row["id"]) {
-            rows.push(row);
+) -> Result<Json<Value>, Error> {
+    let q = ReportQuery {
+        text: q.q.unwrap_or_default().chars().take(200).collect(),
+        printer: q.printer,
+        utc_offset_minutes: q.tz.unwrap_or(0).clamp(-14 * 60, 14 * 60),
+        limit: q.limit.unwrap_or(10).clamp(1, REPORTS_AT_ONCE),
+        offset: q.offset.unwrap_or(0),
+    };
+    let (backend, asked) = (Arc::clone(&app.backend), q.clone());
+    let page = match off_thread(move || backend.reports(&asked)).await? {
+        Some(page) => page?,
+        None => store::page_of(&app.jobs().reports(), &q),
+    };
+    let mut v = page.to_json(&q);
+    v["recording"] = json!(kept_in(&app.backend.config()));
+    Ok(Json(v))
+}
+
+/// Run something that reads or writes the disk where it holds nobody up.
+async fn off_thread<T: Send + 'static>(
+    work: impl FnOnce() -> T + Send + 'static,
+) -> Result<T, Error> {
+    tokio::task::spawn_blocking(work)
+        .await
+        .map_err(|e| Error::Record(format!("the report store stopped: {e}")))
+}
+
+/// Delete these from the disk and from memory; the ids that were there.
+async fn delete_everywhere<B: Backend>(
+    app: &App<B>,
+    ids: Vec<String>,
+) -> Result<Vec<String>, Error> {
+    let (backend, asked) = (Arc::clone(&app.backend), ids.clone());
+    let mut gone = off_thread(move || backend.delete_reports(&asked)).await??;
+    let mut jobs = app.jobs();
+    for id in ids {
+        if jobs.forget(&id) && !gone.contains(&id) {
+            gone.push(id);
         }
     }
-    // RFC 3339 in UTC sorts as text.
-    rows.sort_by(|a, b| b["at"].as_str().cmp(&a["at"].as_str()));
-    rows.truncate(limit);
-    Json(json!({
-        "reports": rows,
-        "recording": app.backend.config().web.record_path,
-    }))
+    Ok(gone)
+}
+
+async fn report_delete<B: Backend>(
+    State(app): State<App<B>>,
+    Path(id): Path<String>,
+) -> Result<Json<Value>, Error> {
+    let gone = delete_everywhere(&app, vec![id.clone()]).await?;
+    if gone.is_empty() {
+        return Err(Error::NotFound(format!("no report {id:?} in the record")));
+    }
+    Ok(Json(json!({ "deleted": gone })))
+}
+
+#[derive(Deserialize)]
+struct DeleteRequest {
+    ids: Vec<String>,
+}
+
+/// Delete several. Named one by one: there is no "delete whatever matches",
+/// because what matches can change between looking and pressing.
+async fn reports_delete<B: Backend>(
+    State(app): State<App<B>>,
+    Json(body): Json<DeleteRequest>,
+) -> Result<Json<Value>, Error> {
+    if body.ids.is_empty() || body.ids.len() > REPORTS_AT_ONCE {
+        return Err(Error::BadRequest(format!(
+            "name 1 to {REPORTS_AT_ONCE} reports to delete"
+        )));
+    }
+    Ok(Json(
+        json!({ "deleted": delete_everywhere(&app, body.ids).await? }),
+    ))
 }
 
 /// One run, as the diagnose route returned it.
@@ -1409,7 +1599,14 @@ async fn report_route<B: Backend>(
     Path(id): Path<String>,
 ) -> Result<Json<Value>, Error> {
     let held = app.jobs().report(&id).cloned();
-    held.or_else(|| app.backend.report(&id))
+    let found = match held {
+        Some(report) => Some(report),
+        None => {
+            let (backend, id) = (Arc::clone(&app.backend), id.clone());
+            off_thread(move || backend.report(&id)).await?
+        }
+    };
+    found
         .map(Json)
         .ok_or_else(|| Error::NotFound(format!("no report {id:?} in the record")))
 }

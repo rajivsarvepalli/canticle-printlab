@@ -1,7 +1,12 @@
 # Data schemas
 
-Everything is append-only JSON Lines, so a year of experiments stays `grep`-able
-and diff-able, and a crashed run never leaves a half-written database.
+Experiments are append-only JSON Lines, so a year of them stays `grep`-able and
+diff-able, and a crashed run never leaves a half-written database.
+
+Reports are the exception. They are looked up, searched, filtered and deleted,
+which are the things an append-only file cannot do, so they are kept in SQLite
+([below](#diagnosesdb--the-reports)) and exported as JSON Lines when a file is
+what is wanted.
 
 ## `ledger.jsonl` — one experiment per line
 
@@ -46,6 +51,24 @@ Why some of these fields exist:
 - `decision.threshold` — pre-registered, same reason.
 - `gcode_sha256` — proves the runtime-parameter claim (same file, different
   `SET_*` commands) rather than hoping the slicer was deterministic.
+
+## `diagnoses.db` — the reports
+
+| Table | Column | What it is |
+|---|---|---|
+| `reports` | `seq` | insertion order, and the key |
+| | `id` | `diag-…`, unique |
+| | `at_ms` | when, milliseconds since 1970 UTC: what the list is sorted by |
+| | `printer` | its name, or empty |
+| | `row` | what a list shows, as JSON |
+| | `search` | what a search reads, in lower case |
+| `bodies` | `seq`, `body` | the whole report as JSON, the line it used to be |
+
+`row` and `search` are worked out from `body` and can be worked out again: raise
+`SCHEMA_VERSION` in `store.rs` when they change. They are a table apart from the
+bodies because a search over thousands of reports then reads megabytes and not a
+hundred of them. Deleted rows are overwritten (`secure_delete`) and their space is
+given back (`auto_vacuum`).
 
 ## `features.json` — from `pl-gcode`, per printed file
 
@@ -114,9 +137,11 @@ data/
   calibration/<camera>.json
   sessions/<session-id>/<exp-id>/{top.jpg,side.jpg,features.json,gcode.sha256}
   ledger/ledger.jsonl
+  diagnoses.db
+  <report-id>/{1-top.jpg,2-side.jpg}     with web.save_images, deleted with the report
   control/chart.jsonl
 ```
 
-Raw artifacts are never rewritten. Re-running a detector emits a new measurement
+Raw artifacts are never rewritten; a report its owner deletes is gone. Re-running a detector emits a new measurement
 record with the detector version in its id (`linewidth_strip@1`), so an old
 conclusion can always be recomputed rather than trusted.

@@ -17,6 +17,7 @@ pl-orca.workspace = true
 pl-patterns.workspace = true
 pl-printers.workspace = true
 base64.workspace = true
+rusqlite.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true

@@ -273,21 +273,40 @@ fn pl_diagnose_shape() -> Value {
 }
 
 #[tokio::test]
-async fn a_success_body_that_carries_error_null_is_a_success() {
-    // The shape several OpenAI-compatible servers send: the key is always there,
-    // null when nothing went wrong. Treating presence as failure discarded every
-    // reply from such a server, which surfaced as the useless "0 of 3 samples
-    // usable: llm returned 200 … : null".
+async fn an_error_field_that_is_null_is_a_reply_with_no_error() {
+    // The documented shape of a finished response, as LM Studio-like servers
+    // and the one this was found on send it.
     let server = Server::default();
     server.push_reply(
         StatusCode::OK,
-        json!({"error": null, "status": "completed", "output_text": "{\"summary\":\"fine\"}"}),
+        json!({
+            "status": "completed", "error": null, "incomplete_details": null,
+            "output": [{"type": "message", "content": [{"type": "output_text", "text": "{\"summary\":\"ok\"}"}]}],
+        }),
     );
-    let base = spawn(server).await;
+    let base = spawn(server.clone()).await;
     let api = ResponsesApi::new(cfg(&base));
-    let text = api
-        .complete(&json!({}))
-        .await
-        .expect("an error field of null is a success");
-    assert_eq!(text, "{\"summary\":\"fine\"}");
+    assert_eq!(
+        api.complete(&json!({})).await.unwrap(),
+        "{\"summary\":\"ok\"}"
+    );
+}
+
+#[tokio::test]
+async fn an_answer_cut_off_at_the_cap_says_so_and_names_the_way_out() {
+    let server = Server::default();
+    server.push_reply(
+        StatusCode::OK,
+        json!({
+            "status": "incomplete", "error": null,
+            "incomplete_details": {"reason": "max_output_tokens"},
+            "output": [{"type": "message", "content": [{"type": "output_text", "text": ""}]}],
+            "usage": {"output_tokens": 900, "output_tokens_details": {"reasoning_tokens": 900}},
+        }),
+    );
+    let base = spawn(server.clone()).await;
+    let api = ResponsesApi::new(cfg(&base));
+    let said = api.complete(&json!({})).await.unwrap_err().to_string();
+    assert!(said.contains("cut off at 900 tokens"), "{said}");
+    assert!(said.contains("900 of them spent thinking"), "{said}");
 }

@@ -28,12 +28,14 @@
 pub mod findings;
 #[cfg(test)]
 mod fixtures;
+pub mod merge;
 pub mod method;
 pub mod record;
+pub mod store;
 
 use base64::Engine as _;
 pub use findings::Finding;
-use pl_config::{Config, Printer};
+use pl_config::{Config, Filament, Printer};
 use pl_gcode::{
     features::{self, Features, LayerStats},
     Extruder, FlowCeiling, SlicerInfo,
@@ -415,6 +417,9 @@ pub struct Evidence {
     /// What the file was sliced with. `None` when it carries no settings block.
     #[serde(default)]
     pub sliced_with: Option<SlicedWith>,
+    /// What the filament's maker says about it, when that was entered.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub maker: Option<Filament>,
 }
 
 /// A program, measured: the evidence for the prompt, and what the answer is
@@ -427,15 +432,20 @@ pub struct Study {
     pub slicer: SlicerInfo,
     /// The file's measured features.
     pub features: Features,
+    /// Whether the melt ceiling the flow is held against was measured.
+    pub ceiling_measured: bool,
 }
 
 impl Study {
     /// The facts an answer is validated against.
     #[must_use]
     pub fn facts(&self) -> Facts<'_> {
+        let flag = |at: &str| self.evidence.file.pointer(at).is_some_and(|v| !v.is_null());
         Facts {
             slicer: Some(&self.slicer),
             features: Some(&self.features),
+            ceiling_assumed: flag("/flow/ceiling_mm3_s") && !self.ceiling_measured,
+            spool_dried: self.evidence.notes.as_deref().is_some_and(says_dried),
         }
     }
 }
@@ -447,12 +457,36 @@ pub struct Facts<'a> {
     pub slicer: Option<&'a SlicerInfo>,
     /// The file's measured features.
     pub features: Option<&'a Features>,
+    /// The flow was held against a melt ceiling nobody measured.
+    pub ceiling_assumed: bool,
+    /// The operator said the spool was dried in the last day.
+    pub spool_dried: bool,
+}
+
+/// Whether the operator's notes carry the page's answer "in the last day" to
+/// the question about the spool.
+fn says_dried(notes: &str) -> bool {
+    notes
+        .to_lowercase()
+        .contains("spool: dried in the last day")
 }
 
 /// Measure a program: parse it once, read its settings, and hold each number
 /// against its limit.
 #[must_use]
 pub fn study(program: &str, printer: Option<&Printer>, ceiling: Option<(f64, bool)>) -> Study {
+    study_with(program, printer, ceiling, |_| None)
+}
+
+/// [`study`], with a way to look up what a filament's maker says by the name of
+/// the profile the file was sliced with.
+#[must_use]
+pub fn study_with<'f>(
+    program: &str,
+    printer: Option<&Printer>,
+    ceiling: Option<(f64, bool)>,
+    maker_of: impl FnOnce(&str) -> Option<&'f Filament>,
+) -> Study {
     let slicer = SlicerInfo::read(program);
     let extruder = Extruder {
         filament_diameter_mm: printer.map_or_else(
@@ -487,11 +521,17 @@ pub fn study(program: &str, printer: Option<&Printer>, ceiling: Option<(f64, boo
             default_width_mm,
         },
     );
-    let evidence = evidence_with(&features, &slicer, program.len(), printer, ceiling);
+    let maker = slicer.get("filament_settings_id").and_then(maker_of);
+    let mut evidence = evidence_with(&features, &slicer, program.len(), printer, ceiling);
+    if maker.is_some() {
+        evidence.findings = findings::findings_with(&features, &slicer, ceiling, maker);
+        evidence.maker = maker.cloned();
+    }
     Study {
         evidence,
         slicer,
         features,
+        ceiling_measured: ceiling.is_some_and(|(_, measured)| measured),
     }
 }
 
@@ -607,7 +647,7 @@ pub fn evidence_with(
             "violation_rate": round(f.violation_rate),
             "violating_layer_range": f.violating_layer_range.map(|(a,b)| [a,b]),
             "worst_byte": f.max_byte,
-            "verdict": f.summary(),
+            "verdict": f.summary_against(ceiling.is_none_or(|(_, measured)| measured)),
         })),
     });
     // This program's own counts beside the slicer's, when the file states them.
@@ -697,6 +737,7 @@ pub fn evidence_with(
         source: None,
         findings: findings::findings(feats, slicer, ceiling),
         sliced_with: SlicedWith::read(slicer),
+        maker: None,
     }
 }
 
@@ -1064,6 +1105,44 @@ pub fn recommend_tests(causes: &[Cause]) -> Vec<Value> {
         .collect()
 }
 
+/// The calibration prints that would replace a number nobody measured.
+///
+/// Built from the findings, not from the model: whether the ceiling is assumed
+/// and whether the file brakes on its walls are facts, and no answer has to
+/// think of them. OrcaSlicer makes both prints itself.
+#[must_use]
+pub fn open_tests(found: &[Finding], facts: Facts<'_>) -> Vec<Value> {
+    let has = |id: &str| found.iter().find(|f| f.id == id);
+    let mut out = Vec::new();
+    if facts.ceiling_assumed && has("flow_over_ceiling").is_some() {
+        out.push(json!({
+            "id": "orca_max_flow_rate",
+            "name": "Max flow rate calibration",
+            "metric": "melt_ceiling_mm3_s",
+            "measures": "the most this hotend melts, mm³/s",
+            "why": "the melt ceiling in this report is assumed. This print measures it for this hotend, this filament and this temperature, and settles whether the flow in this file is too much",
+            "how": "OrcaSlicer's Calibration menu has it as Max flow rate. Print it at the temperature you will use",
+            "then": "enter the flow where the surface first goes bad as this printer's hotend limit, under Settings",
+            "sets": "hotend_limit",
+        }));
+    }
+    let pa = facts
+        .slicer
+        .is_some_and(|s| s.number("pressure_advance").is_some());
+    if let Some(f) = has("wall_brakes").filter(|_| pa) {
+        out.push(json!({
+            "id": "orca_pressure_advance",
+            "name": "Pressure advance calibration",
+            "metric": "pressure_advance_s",
+            "measures": "pressure advance for this filament, s",
+            "why": format!("{} A value carried over from another filament leaves a blob at each brake", f.text),
+            "how": "OrcaSlicer's Calibration menu has it as Pressure advance. Print it after the temperature is settled: the right value moves with it",
+            "then": "enter it in the filament profile",
+        }));
+    }
+    out
+}
+
 /// A measurement's name in words and its unit, for a sentence a person reads.
 fn metric_words(metric: &str) -> (String, &'static str) {
     match metric {
@@ -1186,10 +1265,21 @@ pub struct Change {
     /// no line, why one would not work on this file.
     #[serde(default)]
     pub runtime_note: Option<String>,
+    /// Who proposed it: `model`, `file` when no answer did and a finding calls
+    /// for it by itself, or `maker` when the value is the filament maker's.
+    #[serde(default = "by_model")]
+    pub origin: String,
+    /// Something to look out for when making this change.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mind: Option<String>,
     /// A fact from the file that argues against this change. The change is
     /// still shown: the person decides, knowing what the file says.
     #[serde(default)]
     pub caution: Option<String>,
+}
+
+fn by_model() -> String {
+    "model".into()
 }
 
 /// A recommendation the model made that could not be honoured, and why.
@@ -1241,6 +1331,9 @@ pub struct Diagnosis {
     pub checks: Vec<Check>,
     /// Sample agreement.
     pub agreement: Agreement,
+    /// Said when a cause an answer put first was moved down, and why.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub moved_down: Option<String>,
 }
 
 /// A completed run: the answer plus everything it was based on.
@@ -1357,8 +1450,11 @@ pub fn instructions(cfg: &Config) -> String {
             fact contradicts it, whatever the surface looks like. If \
             `flow.max_observed_mm3_s` exceeds `flow.max_ceiling_mm3_s`, the ceiling \
             in force where that peak is asked, the hotend cannot melt \
-            what the file asked for. If the ceiling is marked ASSUMED, say so and \
-            treat the verdict as provisional.\n\
+            what the file asked for. That holds only for a MEASURED ceiling. If the \
+            ceiling is marked ASSUMED, nobody knows what this hotend melts: being \
+            over it is not evidence of under-extrusion, so do not name \
+            under_extrusion first unless a photo or a note shows thin lines or gaps, \
+            and say which.\n\
          3. One change per print. Order the list; say explicitly that items after \
             the first are only to be tried after the first is measured. Changing two \
             things at once teaches you nothing about either.\n\
@@ -1374,7 +1470,8 @@ pub fn instructions(cfg: &Config) -> String {
             there, or give null - never guess it, and never recommend the value a \
             setting already has. Move the smallest amount that could plausibly fix \
             it: for flow-type ratios a first step is +/-0.01 to 0.03, for \
-            temperatures 5-10 C, for speeds 10-20%.\n\
+            temperatures 5-10 C, for speeds 10-20%. Where a finding gives a value to \
+            use, use that value exactly. The number in `why` is the number in `value`.\n\
          7. `why` must cite the evidence: a number, a layer, a config value, or a \
             named region of a photo. \"This usually helps\" is not a reason.\n\
          8. Do not recommend cosmetic or unrelated settings. Do not recommend \
@@ -1384,8 +1481,10 @@ pub fn instructions(cfg: &Config) -> String {
             expect there if it is true (`metric` + `prediction`, in the units you \
             name). A cause with no number is not a cause, it is a mood - and the \
             test selector cannot use it. Prefer metrics the system can measure: \
-            line_width_mm, corner_radius_mm, string_area_mm2, mass_g, \
-            bulge_mm, layer_shift_mm.\n\
+            line_width_mm, corner_radius_mm, string_area_mm2, mass_g. Two causes \
+            that predict different values of the SAME metric can be told apart by one \
+            print; flow, counts and lengths read from the file are evidence, not \
+            predictions.\n\
          9. Wet filament, a worn nozzle, a loose belt and a failing heater are not \
             slicer settings. When the pattern points at one of those, say it in \
             `summary`, put the check that would show it in `checks`, and what to \
@@ -1397,13 +1496,17 @@ pub fn instructions(cfg: &Config) -> String {
             it is better than a `photo` you cannot localize.\n\
          11. `ruled_out` lists levers the evidence argues AGAINST, each with the \
             number that does it. Where \"What the file shows\" rules a setting out, \
-            do not recommend that setting unless you say what the finding missed.\n\
+            do not recommend that setting unless you say what the finding missed. A \
+            setting is not ruled out because another fault is worse, and never when a \
+            finding points at it.\n\
          12. `checks` lists what the person can do WITHOUT printing to separate two \
             causes, quickest first: the exact action (with the G-code line if there \
             is one), what it means if it happens (`if_so`), what it means if it does \
             not (`if_not`), and the minutes it takes. A purge in the air, a cold \
-            pull, weighing a spool before and after drying: these come before a \
-            test print.\n\n\
+            pull: these come before a test print. Nothing that needs a print belongs \
+            here, and nothing that changes the plate or a setting: that is a change. \
+            If the operator says the spool was dried, do not ask them to check \
+            that again; a purge still shows whether it worked.\n\n\
          The answer is JSON only, matching the schema. No prose outside it.\n",
     );
     if let Some(extra) = cfg
@@ -1419,7 +1522,11 @@ pub fn instructions(cfg: &Config) -> String {
     }
     s.push_str("\nFAULT FAMILIES THIS SYSTEM KNOWS (fault: parameters):\n");
     for (fault, params) in pl_causal::graph() {
-        s.push_str(&format!("{fault}: {}\n", params.join(", ")));
+        s.push_str(&format!("{fault}: {}", params.join(", ")));
+        if let Some(m) = pl_causal::meaning(&fault.0) {
+            s.push_str(&format!(" ({m})"));
+        }
+        s.push('\n');
     }
     s.push_str("\nSETTING CATALOG - key<TAB>unit<TAB>bounds<TAB>dialog<TAB>what it explains:\n");
     s.push_str(&pl_orca::prompt_table());
@@ -1546,6 +1653,14 @@ pub fn user_text(ev: &Evidence) -> String {
             }
             if let Some(advice) = &f.advice {
                 s.push_str(&format!(" (not a setting: {advice})"));
+            }
+            if !f.suggests.is_empty() {
+                let to: Vec<String> = f
+                    .suggests
+                    .iter()
+                    .map(|x| format!("{} = {}", x.setting, show_value(&x.value)))
+                    .collect();
+                s.push_str(&format!(" (value to use: {})", to.join(", ")));
             }
             s.push('\n');
         }
@@ -1879,6 +1994,8 @@ pub fn validate_with(s: &Suggestion, facts: Facts<'_>) -> (Vec<Change>, Vec<Reje
             clamped_from,
             runtime_script: None,
             runtime_note: None,
+            origin: by_model(),
+            mind: None,
             caution: None,
         };
         attach_runtime(&mut change, &setting, facts);
@@ -1917,24 +2034,12 @@ pub fn aggregate(samples: &[Suggestion], requested: usize) -> Diagnosis {
 /// One setting-and-direction as several samples proposed it.
 struct Proposal {
     change: Change,
-    values: Vec<f64>,
-    options: Vec<String>,
+    /// What each answer asked for, whole: a value is shown with the reason
+    /// that was given for it, never with one given for another value.
+    answers: Vec<Change>,
     /// Values that were held to the envelope, beside what was asked.
     clamps: Vec<(f64, f64)>,
     place: usize,
-}
-
-fn middle(values: &mut [f64]) -> Option<f64> {
-    if values.is_empty() {
-        return None;
-    }
-    values.sort_by(f64::total_cmp);
-    let n = values.len();
-    Some(if n % 2 == 1 {
-        values[n / 2]
-    } else {
-        (values[n / 2 - 1] + values[n / 2]) / 2.0
-    })
 }
 
 fn squash(text: &str) -> String {
@@ -1954,6 +2059,16 @@ pub fn aggregate_with(
     found: &[Finding],
 ) -> Diagnosis {
     let usable = samples.len();
+    let mut moved = 0;
+    let samples: Vec<Suggestion> = samples
+        .iter()
+        .map(|s| {
+            let (s, was_moved) = weigh(s, facts);
+            moved += usize::from(was_moved);
+            s
+        })
+        .collect();
+    let samples = samples.as_slice();
     let mut votes: BTreeMap<String, usize> = BTreeMap::new();
     for s in samples {
         if let Some(top) = s.causes.first() {
@@ -2039,8 +2154,7 @@ pub fn aggregate_with(
                             direction: way,
                             ..c.clone()
                         },
-                        values: Vec::new(),
-                        options: Vec::new(),
+                        answers: Vec::new(),
                         clamps: Vec::new(),
                         place: 0,
                     });
@@ -2055,23 +2169,24 @@ pub fn aggregate_with(
             p.change.support += 1;
             // Mean of the confidences seen, weighted equally per sample.
             p.change.confidence += (c.confidence - p.change.confidence) / p.change.support as f64;
-            if p.change.why.len() < c.why.len() {
-                p.change.why = c.why;
-            }
             if let (Some(asked), Some(v)) = (c.clamped_from, c.value) {
                 p.clamps.push((v, asked));
             }
-            p.values.extend(c.value);
-            p.options.extend(c.value_text);
+            p.answers.push(c);
             p.place += place;
         }
     }
     for p in &mut proposals {
         // Samples that agree on the setting rarely agree on the last digit.
         // The middle value is the one no single sample can drag.
-        if let (Some(v), Some(setting)) = (middle(&mut p.values), pl_orca::find(&p.change.key)) {
-            let v = setting.quantize(v);
-            p.change.value = Some(v);
+        // It is one an answer gave, not a mean of two: a mean is a number
+        // nobody proposed, beside a reason that names another.
+        if let Some(chosen) = chosen(&p.answers) {
+            p.change.why = chosen.why.clone();
+            p.change.value = chosen.value;
+            p.change.value_text.clone_from(&chosen.value_text);
+        }
+        if let (Some(v), Some(setting)) = (p.change.value, pl_orca::find(&p.change.key)) {
             // "Held to a sane range" only when the value shown is one that was.
             p.change.clamped_from = p
                 .clamps
@@ -2079,13 +2194,6 @@ pub fn aggregate_with(
                 .find(|(held, _)| (held - v).abs() < setting.step / 2.0)
                 .map(|(_, asked)| *asked);
             attach_runtime(&mut p.change, &setting, facts);
-        }
-        if let Some(most) = p
-            .options
-            .iter()
-            .max_by_key(|o| p.options.iter().filter(|x| x == o).count())
-        {
-            p.change.value_text = Some(most.clone());
         }
         // What the file argues against is said on the change, not hidden: the
         // finding is conditional on the symptom, and the person can see both.
@@ -2105,7 +2213,21 @@ pub fn aggregate_with(
             .then_with(|| a.change.key.cmp(&b.change.key))
             .then_with(|| a.change.direction.cmp(&b.change.direction))
     });
-    let changes: Vec<Change> = proposals.into_iter().map(|p| p.change).collect();
+    let mut changes: Vec<Change> = proposals.into_iter().map(|p| p.change).collect();
+    add_suggested(&mut changes, facts, found);
+    let far = found.iter().any(|f| f.id == "long_trips_between_parts");
+    for c in &mut changes {
+        if c.key == "travel_speed" && c.direction == "down" && far {
+            c.mind = Some(
+                "a slower trip gives the nozzle longer to ooze, and this file has long trips between its parts".into(),
+            );
+        }
+        if c.key == "print_sequence" && c.value_text.as_deref() == Some("by object") {
+            c.mind = Some(
+                "each finished part stays on the bed while the next is printed, so the toolhead and the gantry need clearance around it. Putting the parts side by side shortens the same trips and needs none".into(),
+            );
+        }
+    }
 
     let mut causes = rep.map(|r| r.causes.clone()).unwrap_or_default();
     // Re-rank the representative's causes by how often the fault name appeared
@@ -2139,12 +2261,12 @@ pub fn aggregate_with(
     let mut checks: Vec<Check> = Vec::new();
     for s in samples {
         for c in &s.cannot_tell_apart {
-            if !cannot.iter().any(|x| x.to_lowercase() == c.to_lowercase()) && cannot.len() < 6 {
+            if !cannot.iter().any(|x| merge::same_pair(x, c)) && cannot.len() < 6 {
                 cannot.push(c.clone());
             }
         }
         for m in &s.measurements_needed {
-            if !need.iter().any(|x| x.to_lowercase() == m.to_lowercase()) && need.len() < 6 {
+            if !need.iter().any(|x| merge::same_measurement(x, m)) && need.len() < 6 {
                 need.push(m.clone());
             }
         }
@@ -2156,6 +2278,11 @@ pub fn aggregate_with(
             // A catalog key where the model used one; its own words otherwise.
             let lever = pl_orca::find(&r.lever)
                 .map_or_else(|| r.lever.trim().to_string(), |s| s.key.to_string());
+            // The model may not wave away what the file gives a reason to look
+            // at. "Not the main fault" is not evidence against a setting.
+            if found.iter().any(|f| f.settings.contains(&lever)) {
+                continue;
+            }
             let known = ruled_out.iter().any(|x| {
                 (!lever.is_empty() && squash(&x.lever) == squash(&lever))
                     || squash(&x.because) == squash(because)
@@ -2173,9 +2300,15 @@ pub fn aggregate_with(
             if action.is_empty() {
                 continue;
             }
-            // Two samples describe the same check in slightly different words.
-            let key: String = squash(action).chars().take(20).collect();
-            let known = checks.iter().any(|x| squash(&x.action).starts_with(&key));
+            // These are the checks that cost no print, and the operator has
+            // already answered one of them.
+            if merge::needs_a_print(action)
+                || (facts.ceiling_assumed && merge::about_melt_ceiling(action))
+                || (facts.spool_dried && merge::asks_if_dry(action))
+            {
+                continue;
+            }
+            let known = checks.iter().any(|x| merge::same_check(&x.action, action));
             if !known && checks.len() < 5 {
                 checks.push(Check {
                     action: action.to_string(),
@@ -2188,6 +2321,24 @@ pub fn aggregate_with(
                     },
                 });
             }
+        }
+    }
+    // Ooze and zits look the same from a damp spool as from a hot nozzle, and
+    // the file cannot tell which. Two minutes and no print can, so the check is
+    // there whether or not an answer thought of it.
+    let oozes = matches!(primary.as_deref(), Some("stringing" | "blobs_and_zits"));
+    let temp = facts.slicer.and_then(|s| s.number("nozzle_temperature"));
+    if let Some(t) = temp.filter(|_| oozes) {
+        let action = format!(
+            "Purge in the air at {t:.0} °C and watch the strand: M83, then G1 E50 F300, twice."
+        );
+        if !checks.iter().any(|c| merge::same_check(&c.action, &action)) {
+            checks.push(Check {
+                action,
+                if_so: "Popping, steam or a blistered strand: the filament is damp, whatever was done to the spool. Dry it before changing a setting for this.".into(),
+                if_not: "A clean strand: it is dry enough, and the heat and the trips are what is left.".into(),
+                minutes: 2.0,
+            });
         }
     }
     // Quickest first; a check with no time given goes last.
@@ -2231,6 +2382,11 @@ pub fn aggregate_with(
         measurements_needed: need,
         ruled_out,
         checks,
+        moved_down: (moved > 0).then(|| {
+            format!(
+                "{moved} of {usable} answers put under-extrusion first. That rests on a melt ceiling nobody has measured, so it was moved below the causes the file does show"
+            )
+        }),
         agreement: Agreement {
             requested,
             usable,
@@ -2248,6 +2404,182 @@ pub fn aggregate_with(
                 .collect(),
         },
     }
+}
+
+/// The answer whose value stands for the group: the option most of them chose,
+/// or the middle number. Of two middle numbers, the surer answer's.
+fn chosen(answers: &[Change]) -> Option<&Change> {
+    let mut numbers: Vec<&Change> = answers.iter().filter(|c| c.value.is_some()).collect();
+    if numbers.is_empty() {
+        let same = |c: &Change| {
+            answers
+                .iter()
+                .filter(|o| o.value_text == c.value_text)
+                .count()
+        };
+        // The first of the most common, not the last.
+        return answers.iter().rev().max_by_key(|c| same(c));
+    }
+    numbers.sort_by(|a, b| {
+        a.value
+            .partial_cmp(&b.value)
+            .unwrap_or(std::cmp::Ordering::Equal)
+    });
+    let n = numbers.len();
+    let (low, high) = (numbers[(n - 1) / 2], numbers[n / 2]);
+    Some(if high.confidence > low.confidence {
+        high
+    } else {
+        low
+    })
+}
+
+/// Put in what the findings call for by themselves.
+///
+/// The maker's figure stands in for a model's guess at the same setting. A
+/// change no answer proposed is added at the end when the finding behind it is
+/// not a minor one: three answers that all forget the wall generator do not
+/// make 1,222 pieces of gap fill go away.
+fn add_suggested(changes: &mut Vec<Change>, facts: Facts<'_>, found: &[Finding]) {
+    for f in found.iter().filter(|f| f.weight != "info") {
+        for s in &f.suggests {
+            let at = changes.iter().position(|c| c.key == s.setting);
+            if at.is_some() && !s.makers {
+                continue;
+            }
+            let ask = Suggestion {
+                changes: vec![RawChange {
+                    setting: s.setting.clone(),
+                    value: Some(s.value.clone()),
+                    why: Some(s.why.clone()),
+                    ..RawChange::default()
+                }],
+                ..Suggestion::default()
+            };
+            let Some(mut c) = validate_with(&ask, facts).0.pop() else {
+                continue;
+            };
+            c.origin = if s.makers { "maker" } else { "file" }.into();
+            c.support = 0;
+            c.confidence = 0.0;
+            c.caution = found
+                .iter()
+                .find(|f| f.rules_out.contains(&c.key))
+                .map(|f| f.text.clone());
+            match at {
+                Some(i) => {
+                    c.support = changes[i].support;
+                    c.confidence = changes[i].confidence;
+                    changes[i] = c;
+                    let mut n = 0;
+                    changes.retain(|c| {
+                        n += usize::from(c.key == s.setting);
+                        c.key != s.setting || n == 1
+                    });
+                }
+                None => changes.push(c),
+            }
+        }
+    }
+}
+
+/// How sure an answer may be of a fault that rests on an assumed ceiling.
+const ON_AN_ASSUMED_LIMIT: f64 = 0.5;
+
+/// One answer with its causes named by what they are and held to what they
+/// rest on. The flag says that its first cause was moved down.
+///
+/// Rules 2 and 7 of the method, applied to the answer: a flow above a number
+/// nobody measured is a question about that number. It can stand behind a
+/// cause, and it cannot put that cause ahead of one the file does show. A
+/// photo of gaps, or a note about them, is evidence of its own, and a cause
+/// that rests on one keeps its place.
+fn weigh(s: &Suggestion, facts: Facts<'_>) -> (Suggestion, bool) {
+    let mut s = s.clone();
+    for c in &mut s.causes {
+        // Kept as the answer wrote it unless it is the wrong name for a thing
+        // there is a right name for.
+        if c.metric.contains("over_air") || c.metric.contains("unsupported") {
+            c.fault = "unsupported_lines".into();
+        }
+    }
+    // One answer names a fault once, with all it had to say for it.
+    let mut causes: Vec<Cause> = Vec::new();
+    for c in std::mem::take(&mut s.causes) {
+        let name = normalize_fault(&c.fault);
+        match causes
+            .iter_mut()
+            .find(|k| normalize_fault(&k.fault) == name)
+        {
+            Some(k) => {
+                k.confidence = k.confidence.max(c.confidence);
+                if let (Some(a), Some(b)) = (&mut k.evidence, &c.evidence) {
+                    *a = format!("{} {}", a.trim_end(), b.trim());
+                }
+            }
+            None => causes.push(c),
+        }
+    }
+    s.causes = causes;
+    if !facts.ceiling_assumed {
+        return (s, false);
+    }
+    let assumed = |c: &Cause| {
+        normalize_fault(&c.fault) == "under_extrusion"
+            && !matches!(c.basis.trim(), "photo" | "notes" | "printer")
+    };
+    for c in s.causes.iter_mut().filter(|c| assumed(c)) {
+        c.confidence = c.confidence.min(ON_AN_ASSUMED_LIMIT);
+    }
+    let first_was = s.causes.first().is_some_and(assumed);
+    let better = s
+        .causes
+        .iter()
+        .any(|c| !assumed(c) && c.basis.trim() != "prior" && c.confidence >= ON_AN_ASSUMED_LIMIT);
+    if !better {
+        return (s, false);
+    }
+    // Stable: the others keep the order the answer gave them.
+    s.causes.sort_by_key(assumed);
+    if !first_was {
+        return (s, false);
+    }
+    s.summary = summary_of(&s.causes);
+    (s, true)
+}
+
+/// A summary from the causes, in the answer's own words.
+fn summary_of(causes: &[Cause]) -> String {
+    causes
+        .iter()
+        .take(3)
+        .enumerate()
+        .map(|(i, c)| {
+            let mut name = normalize_fault(&c.fault).replace('_', " ");
+            if i == 0 {
+                if let Some(first) = name.get_mut(0..1) {
+                    first.make_ascii_uppercase();
+                }
+                name.push_str(" comes first.");
+            } else {
+                name = format!("Then {name}.");
+            }
+            match c
+                .evidence
+                .as_deref()
+                .map(str::trim)
+                .filter(|e| !e.is_empty())
+            {
+                Some(e) => {
+                    let mut said = e.trim_end_matches('.').chars();
+                    let first = said.next().map(|c| c.to_uppercase().to_string());
+                    format!("{name} {}{}.", first.unwrap_or_default(), said.as_str())
+                }
+                None => name,
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
 }
 
 fn normalize_fault(f: &str) -> String {
@@ -2313,7 +2645,9 @@ impl<M: pl_printers::Moonraker, L: Llm + ?Sized> Engine<M, L> {
 
         on(Stage::Measuring);
         let ceiling = printer.map(|p| self.cfg.ceiling_for(p));
-        let mut study = study(&program, printer, ceiling);
+        let mut study = study_with(&program, printer, ceiling, |profile| {
+            self.cfg.filament_for(profile)
+        });
         let ev = &mut study.evidence;
         ev.image_count = ask.images.len();
         ev.source = ask.source.clone();
@@ -2426,7 +2760,11 @@ impl<M: pl_printers::Moonraker, L: Llm + ?Sized> Engine<M, L> {
         }
 
         let diagnosis = aggregate_with(&samples, n, study.facts(), &ev.findings);
-        let recommended_tests = recommend_tests(&diagnosis.causes);
+        // What the file itself leaves unmeasured first, then what would tell
+        // the model's causes apart.
+        let mut recommended_tests = open_tests(&ev.findings, study.facts());
+        recommended_tests.extend(recommend_tests(&diagnosis.causes));
+        warnings.extend(diagnosis.moved_down.clone());
         // "Disagreed" means the samples did not all name the same top fault —
         // including the exact 50/50 split, which a `fraction < 0.5` test would
         // have waved through as if it were agreement.
@@ -2616,6 +2954,16 @@ impl Report {
                         "   NOTE: clamped from {raw} — outside the sane envelope for this setting\n"
                     ));
                 }
+                match c.origin.as_str() {
+                    "maker" => out.push_str("   from: the filament maker's figure\n"),
+                    "file" => {
+                        out.push_str("   from: what the file shows; none of the answers named it\n")
+                    }
+                    _ => {}
+                }
+                if let Some(mind) = &c.mind {
+                    out.push_str(&format!("   MIND: {mind}\n"));
+                }
                 if let Some(caution) = &c.caution {
                     out.push_str(&format!(
                         "   CAUTION: the file argues against this: {caution}\n"
@@ -2631,10 +2979,14 @@ impl Report {
                     (None, Some(note)) => out.push_str(&format!("   no runtime test: {note}\n")),
                     (None, None) => {}
                 }
-                out.push_str(&format!(
-                    "   scope: {} · supported by {} sample(s) · confidence {:.2}\n",
-                    c.scope_note, c.support, c.confidence
-                ));
+                out.push_str(&format!("   scope: {}", c.scope_note));
+                if c.support > 0 {
+                    out.push_str(&format!(
+                        " · supported by {} sample(s) · confidence {:.2}",
+                        c.support, c.confidence
+                    ));
+                }
+                out.push('\n');
             }
             out.push('\n');
         }
@@ -2700,22 +3052,32 @@ impl Report {
         }
 
         if !self.recommended_tests.is_empty() {
-            out.push_str("## To confirm: print the cheapest test that separates them\n");
+            out.push_str("## To confirm: print these before trusting a guess\n");
             for t in &self.recommended_tests {
+                let minutes = t["minutes"].as_f64().unwrap_or(0.0);
                 out.push_str(&format!(
-                    "- {} ({}) measures {} in {:.0} min: {}\n",
+                    "- {} ({}) measures {}{}: {}\n",
                     t["name"].as_str().unwrap_or("test print"),
                     t["id"].as_str().unwrap_or("?"),
                     t["measures"]
                         .as_str()
                         .or_else(|| t["metric"].as_str())
                         .unwrap_or("?"),
-                    t["minutes"].as_f64().unwrap_or(0.0),
+                    if minutes > 0.0 {
+                        format!(" in {minutes:.0} min")
+                    } else {
+                        String::new()
+                    },
                     t["why"].as_str().unwrap_or("")
                 ));
                 if let Some(sep) = t["separates"].as_array().filter(|a| !a.is_empty()) {
                     let names: Vec<&str> = sep.iter().filter_map(Value::as_str).collect();
                     out.push_str(&format!("    separates: {}\n", names.join(", ")));
+                }
+                for (key, says) in [("how", "how"), ("then", "then")] {
+                    if let Some(x) = t[key].as_str() {
+                        out.push_str(&format!("    {says}: {x}\n"));
+                    }
                 }
                 if let Some(g) = t["generate"].as_str() {
                     out.push_str(&format!("    make it: {g}\n"));
@@ -2838,23 +3200,14 @@ fn fnv(bytes: &str) -> u64 {
     h
 }
 
-/// Append one record to the JSONL corpus. Silent when recording is off.
-pub fn record_to_disk(cfg: &Config, report: &Report, images: &[Image]) -> std::io::Result<()> {
-    let Some(path) = cfg.web.record_path.as_deref() else {
-        return Ok(());
-    };
-    if let Some(parent) = std::path::Path::new(path).parent() {
-        if !parent.as_os_str().is_empty() {
-            std::fs::create_dir_all(parent)?;
-        }
-    }
-    if cfg.web.save_images {
-        let dir = std::path::Path::new(path)
-            .parent()
-            .unwrap_or_else(|| std::path::Path::new("."))
-            .join(report.id.clone());
-        std::fs::create_dir_all(&dir)?;
-        for img in images {
+/// The photos of a run as files to save beside its record: a plain name each,
+/// and no two alike. A phone calls every photo `image.jpg`.
+#[must_use]
+pub fn photo_files(images: &[Image]) -> Vec<(String, Vec<u8>)> {
+    images
+        .iter()
+        .enumerate()
+        .map(|(i, img)| {
             let bytes = base64::engine::general_purpose::STANDARD
                 .decode(&img.base64)
                 .unwrap_or_default();
@@ -2869,16 +3222,9 @@ pub fn record_to_disk(cfg: &Config, report: &Report, images: &[Image]) -> std::i
                     }
                 })
                 .collect();
-            std::fs::write(dir.join(safe), bytes)?;
-        }
-    }
-    use std::io::Write;
-    let mut f = std::fs::OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(path)?;
-    writeln!(f, "{}", report.record(images))?;
-    Ok(())
+            (format!("{}-{safe}", i + 1), bytes)
+        })
+        .collect()
 }
 
 #[cfg(test)]
@@ -2905,6 +3251,7 @@ mod tests {
 
     fn config(samples: usize) -> Config {
         Config {
+            filaments: vec![],
             printers: vec![printer()],
             llm: LlmCfg {
                 base_url: "http://10.0.0.9:8000/v1".into(),
@@ -3592,7 +3939,7 @@ mod tests {
             .map(|t| asking(vec![change("nozzle_temperature", json!(t))]))
             .collect();
         let d = aggregate_with(&samples, 3, study.facts(), &study.evidence.findings);
-        assert_eq!(d.changes.len(), 1);
+        assert_eq!(d.changes[0].key, "nozzle_temperature");
         assert_eq!(
             d.changes[0].value,
             Some(260.0),
@@ -3667,6 +4014,301 @@ mod tests {
             text.contains("no runtime test: this file retracts"),
             "{text}"
         );
+    }
+
+    #[test]
+    fn a_value_is_shown_with_the_reason_given_for_it() {
+        // Seen live: 265 and 270 became 268 beside "lowering it to 265".
+        let answer = |t: i64, sure: f64, more: &str| {
+            let mut c = change("nozzle_temperature", json!(t));
+            c.why = Some(format!("lowering it to {t} stops the ooze{more}"));
+            c.confidence = Some(sure);
+            asking(vec![c])
+        };
+        for (answers, value) in [
+            (
+                vec![answer(265, 0.6, ""), answer(270, 0.6, ", at length")],
+                265.0,
+            ),
+            (
+                vec![answer(265, 0.6, ", at length"), answer(270, 0.8, "")],
+                270.0,
+            ),
+            (
+                vec![
+                    answer(255, 0.9, ", at length"),
+                    answer(260, 0.1, ""),
+                    answer(272, 0.9, ""),
+                ],
+                260.0,
+            ),
+        ] {
+            let c = &aggregate(&answers, answers.len()).changes[0];
+            assert_eq!(c.value, Some(value));
+            assert!(
+                c.why.contains(&format!("to {value} ")),
+                "{value}: {}",
+                c.why
+            );
+        }
+    }
+
+    fn assumed() -> Facts<'static> {
+        Facts {
+            ceiling_assumed: true,
+            ..Facts::default()
+        }
+    }
+
+    fn cause_from(fault: &str, sure: f64, basis: &str, metric: &str) -> Cause {
+        Cause {
+            fault: fault.into(),
+            confidence: sure,
+            basis: basis.into(),
+            metric: metric.into(),
+            evidence: Some(format!("the {metric} number.")),
+            ..Cause::default()
+        }
+    }
+
+    fn blames(causes: Vec<Cause>) -> Suggestion {
+        Suggestion {
+            summary: "The primary fault is the melt ceiling.".into(),
+            causes,
+            ..Suggestion::default()
+        }
+    }
+
+    #[test]
+    fn a_fault_on_an_assumed_ceiling_stands_behind_what_the_file_shows() {
+        // The three causes a real model gave for the worked case.
+        let live = blames(vec![
+            cause_from("under_extrusion", 1.0, "file", "flow_max_observed_mm3_s"),
+            cause_from("stringing", 0.9, "file", "travel_between_objects_count"),
+            cause_from("poor_first_layer", 0.8, "file", "solid_over_air_mm"),
+        ]);
+        let three = [live.clone(), live.clone(), live.clone()];
+        let d = aggregate_with(&three, 3, assumed(), &[]);
+        assert_eq!(d.agreement.primary.as_deref(), Some("stringing"));
+        let order: Vec<&str> = d.causes.iter().map(|c| c.fault.as_str()).collect();
+        assert_eq!(order, ["stringing", "unsupported_lines", "under_extrusion"]);
+        assert!(d.causes[2].confidence <= 0.5);
+        assert!(d
+            .moved_down
+            .as_deref()
+            .unwrap()
+            .starts_with("3 of 3 answers"));
+        assert!(!d.summary.contains("primary fault"), "{}", d.summary);
+        assert!(
+            d.summary.starts_with("Stringing comes first. The travel"),
+            "{}",
+            d.summary
+        );
+
+        // Second is no better a place for it than first.
+        let second = blames(vec![
+            live.causes[1].clone(),
+            live.causes[0].clone(),
+            live.causes[2].clone(),
+        ]);
+        let d = aggregate_with(&[second], 1, assumed(), &[]);
+        assert_eq!(d.causes[2].fault, "under_extrusion");
+        assert!(d.moved_down.is_none(), "it was not first");
+
+        // Measured, the same answers stand as they were given.
+        let d = aggregate(&three, 3);
+        assert_eq!(d.agreement.primary.as_deref(), Some("under_extrusion"));
+        assert!(d.moved_down.is_none() && d.summary.contains("primary fault"));
+        // So do they when a photo shows it, or when there is nothing better.
+        for causes in [
+            vec![
+                cause_from("under_extrusion", 0.9, "photo", "line_width_mm"),
+                live.causes[1].clone(),
+            ],
+            vec![live.causes[0].clone(), cause_from("clog", 0.9, "prior", "")],
+            vec![live.causes[0].clone()],
+        ] {
+            let d = aggregate_with(&[blames(causes)], 1, assumed(), &[]);
+            assert_eq!(d.agreement.primary.as_deref(), Some("under_extrusion"));
+            assert!(d.moved_down.is_none());
+        }
+    }
+
+    #[test]
+    fn a_fault_named_twice_in_one_answer_is_one_cause() {
+        let d = aggregate(
+            &[blames(vec![
+                cause_from("stringing", 0.7, "photo", "a"),
+                cause_from("Stringing", 0.9, "file", "b"),
+                cause_from("blobs_and_zits", 0.5, "file", "c"),
+            ])],
+            1,
+        );
+        assert_eq!(d.causes.len(), 2);
+        assert_eq!(
+            d.causes[0].evidence.as_deref(),
+            Some("the a number. the b number.")
+        );
+    }
+
+    #[test]
+    fn what_the_file_calls_for_is_there_even_when_no_answer_named_it() {
+        let maker = Filament {
+            name: "asa-cf".into(),
+            nozzle_temp_c: Some(260.0),
+            max_speed_mm_s: Some(100.0),
+        };
+        let study = study_with(&crate::fixtures::plate(), None, None, |p| {
+            assert_eq!(p.trim_matches('"'), "Generic ASA-CF");
+            Some(&maker)
+        });
+        let mut pa = change("pressure_advance", json!(0.03));
+        pa.setting = "nozzle_temperature".into();
+        pa.value = Some(json!(270));
+        let mut slow = change("travel_speed", json!(200));
+        slow.direction = Some("down".into());
+        let mut by_object = change("print_sequence", json!("by object"));
+        by_object.order = Some(2);
+        let mut s = asking(vec![pa, by_object, slow]);
+        s.ruled_out = vec![
+            RuledOut {
+                lever: "wall_generator".into(),
+                because: "x".into(),
+                measured: false,
+            },
+            RuledOut {
+                lever: "pressure_advance".into(),
+                because: "not the main fault".into(),
+                measured: false,
+            },
+            RuledOut {
+                lever: "z_hop".into(),
+                because: "62 lifted trips".into(),
+                measured: false,
+            },
+        ];
+        let d = aggregate_with(&[s], 1, study.facts(), &study.evidence.findings);
+        let t = named(&d.changes, "nozzle_temperature");
+        assert_eq!(
+            (t.value, t.origin.as_str(), t.support),
+            (Some(260.0), "maker", 1)
+        );
+        assert!(t.why.contains("260"), "{}", t.why);
+        let v = named(&d.changes, "filament_max_volumetric_speed");
+        assert_eq!(
+            (v.value, v.origin.as_str(), v.support),
+            (Some(9.5), "maker", 0)
+        );
+        let p = named(&d.changes, "part_placement");
+        assert_eq!(
+            (p.value_text.as_deref(), p.origin.as_str()),
+            (Some("side by side"), "file")
+        );
+        assert_eq!(p.scope, "plate");
+        let slow = named(&d.changes, "travel_speed");
+        assert!(slow.mind.as_deref().unwrap().contains("longer to ooze"));
+        assert!(named(&d.changes, "print_sequence")
+            .mind
+            .as_deref()
+            .unwrap()
+            .contains("clearance"));
+        assert_eq!(
+            named(&d.changes, "sparse_infill_pattern")
+                .value_text
+                .as_deref(),
+            Some("gyroid")
+        );
+        assert_eq!(named(&d.changes, "sparse_infill_density").value, Some(20.0));
+        let levers: Vec<&str> = d.ruled_out.iter().map(|r| r.lever.as_str()).collect();
+        assert!(
+            levers.contains(&"z_hop") && levers.contains(&"retraction_length"),
+            "{levers:?}"
+        );
+        assert!(
+            !levers.contains(&"wall_generator")
+                || !study
+                    .evidence
+                    .findings
+                    .iter()
+                    .any(|f| f.id == "gap_fill_in_pieces")
+        );
+    }
+
+    #[test]
+    fn a_dried_spool_is_not_asked_about_again_and_a_print_is_not_a_check() {
+        let c = |a: &str| Check {
+            action: a.into(),
+            minutes: 2.0,
+            ..Check::default()
+        };
+        let s = Suggestion {
+            checks: vec![
+                c("Check the filament spool for moisture."),
+                c("Purge 50 mm in the air and listen for popping."),
+                c("Print a single-wall cube and measure it."),
+                c("Check filament dryness by snapping a piece."),
+            ],
+            ..Suggestion::default()
+        };
+        let left = |dried: bool| {
+            let facts = Facts {
+                spool_dried: dried,
+                ..Facts::default()
+            };
+            aggregate_with(std::slice::from_ref(&s), 1, facts, &[])
+                .checks
+                .len()
+        };
+        // The two about the spool are one question, asked two ways.
+        assert_eq!((left(false), left(true)), (2, 1));
+        assert!(says_dried("Strings.\nSpool: dried in the last day."));
+        assert!(!says_dried("Spool: not dried recently."));
+    }
+
+    #[test]
+    fn ooze_always_comes_with_the_purge_that_tells_damp_from_hot() {
+        let st = study(&crate::fixtures::plate(), None, None);
+        let ooze = blames(vec![cause_from("stringing", 0.9, "photo", "x")]);
+        let mut asked = ooze.clone();
+        asked.checks = vec![Check {
+            action: "Purge 50 mm in the air.".into(),
+            ..Check::default()
+        }];
+        for s in [&ooze, &asked] {
+            let d = aggregate_with(std::slice::from_ref(s), 1, st.facts(), &[]);
+            assert_eq!(d.checks.len(), 1, "{:?}", d.checks);
+        }
+        let d = aggregate_with(&[ooze], 1, st.facts(), &[]);
+        assert!(d.checks[0].action.contains("at 280 °C"), "{:?}", d.checks);
+        let warp = blames(vec![cause_from("warping", 0.9, "photo", "x")]);
+        assert!(aggregate_with(&[warp], 1, st.facts(), &[])
+            .checks
+            .is_empty());
+    }
+
+    #[test]
+    fn an_unmeasured_number_gets_the_calibration_that_measures_it() {
+        let ceiling = Some((8.0, false));
+        let st = study(&crate::fixtures::plate(), Some(&printer()), ceiling);
+        assert!(st.facts().ceiling_assumed);
+        let ids = |st: &Study| -> Vec<String> {
+            open_tests(&st.evidence.findings, st.facts())
+                .iter()
+                .map(|t| t["id"].as_str().unwrap().to_string())
+                .collect()
+        };
+        assert!(ids(&st).contains(&"orca_max_flow_rate".to_string()));
+        let verdict = st.evidence.file["flow"]["verdict"].as_str().unwrap();
+        assert!(
+            verdict.contains("ASSUMED") && !verdict.contains("fault"),
+            "{verdict}"
+        );
+        let st = study(
+            &crate::fixtures::plate(),
+            Some(&printer()),
+            Some((8.0, true)),
+        );
+        assert!(!ids(&st).contains(&"orca_max_flow_rate".to_string()));
     }
 
     #[test]
@@ -3995,7 +4637,8 @@ mod tests {
         assert_eq!(shape(&[set.clone(), up.clone(), down]), one_order);
         // And a "set" that came first still joins the one direction there is.
         let joined = shape(&[set, up]);
-        assert_eq!(joined, vec![("up".to_string(), 2, Some(255.0))]);
+        // The value is one that was asked for, not the 255 between them.
+        assert_eq!(joined, vec![("up".to_string(), 2, Some(250.0))]);
     }
 
     #[test]

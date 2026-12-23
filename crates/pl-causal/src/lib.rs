@@ -166,6 +166,21 @@ pub struct Plan {
     pub rationale: String,
 }
 
+/// What a fault is, for the names that have been used for something else.
+#[must_use]
+pub fn meaning(fault: &str) -> Option<&'static str> {
+    Some(match fault {
+        "under_extrusion" => "lines thinner than asked for: gaps between lines, a short weight",
+        "stringing" => "hair-thin threads left by ooze on trips",
+        "unsupported_lines" => {
+            "lines laid over nothing, on any layer: strands as thick as a printed line, sagging or dragged loose, a rough top"
+        }
+        "poor_first_layer" => "the first layer on the bed, and no other layer",
+        "blobs_and_zits" => "lumps on a wall, where a line starts, stops or brakes",
+        _ => return None,
+    })
+}
+
 /// The candidate causes of a fault family, with the parameters they touch.
 ///
 /// Deliberately small and reviewable. Every entry should be a mechanism someone
@@ -205,6 +220,18 @@ pub fn graph() -> Vec<(Fault, Vec<&'static str>)> {
                 "nozzle_temp",
                 "filament_moisture",
                 "wipe",
+            ],
+        ),
+        // A line needs something under it. Not a first-layer fault, whatever
+        // layer it is on: the bed is the one thing a first layer always has.
+        (
+            Fault::new("unsupported_lines"),
+            vec![
+                "sparse_infill_pattern",
+                "sparse_infill_density",
+                "internal_solid_infill_speed",
+                "internal_bridge_speed",
+                "top_shell_layers",
             ],
         ),
         (
@@ -380,5 +407,9 @@ mod tests {
         assert!(g.len() >= 10);
         assert!(g.iter().all(|(_, params)| !params.is_empty()));
         assert!(g.iter().any(|(f, _)| f == &Fault::new("corner_overshoot")));
+        for name in ["unsupported_lines", "poor_first_layer", "stringing"] {
+            assert!(g.iter().any(|(f, _)| f == &Fault::new(name)), "{name}");
+            assert!(meaning(name).is_some(), "{name}");
+        }
     }
 }

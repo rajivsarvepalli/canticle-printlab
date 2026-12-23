@@ -675,7 +675,7 @@ async fn a_job_outlives_the_request_that_started_it() {
     assert_eq!(rows[0]["headline"], "Outer walls are starved.");
     assert_eq!(rows[0]["first_change"]["label"], "Flow ratio");
     assert_eq!(rows[0]["changes"], 1);
-    assert_eq!(list["recording"], "data/test-diagnoses.jsonl");
+    assert_eq!(list["recording"], "data/test-diagnoses.db");
 
     let (status, _, report) = call(app.clone(), get("/api/reports/diag-test")).await;
     assert_eq!(status, StatusCode::OK, "{report}");
@@ -1009,7 +1009,7 @@ async fn health_and_config_describe_the_service_without_leaking_the_key() {
     assert_eq!(cfg["printers"][0]["ceiling_measured"], true);
     assert_eq!(cfg["printers"][1]["allow_print_start"], true);
     assert_eq!(cfg["limits"]["max_images"], 6);
-    assert_eq!(cfg["recording"], "data/test-diagnoses.jsonl");
+    assert_eq!(cfg["recording"], "data/test-diagnoses.db");
 
     let (_, _, catalog) = call(app(), get("/api/catalog")).await;
     let keys: Vec<&str> = catalog
@@ -1254,7 +1254,7 @@ async fn the_doctor_reports_wiring_without_calling_the_model() {
     );
     assert!(body["prompt"]["catalog_settings"].as_u64().unwrap() > 30);
     assert_eq!(body["prompt"]["samples"], 3);
-    assert_eq!(body["record"], "data/test-diagnoses.jsonl");
+    assert_eq!(body["record"], "data/test-diagnoses.db");
     assert!(fake.calls().contains(&"probe_llm".to_string()));
 }
 
@@ -1730,4 +1730,219 @@ async fn a_container_boots_empty_and_the_console_finishes_the_setup() {
     assert_eq!(reloaded.config.printers.len(), 1);
     assert!(reloaded.config.ready());
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A folder that goes away with the test.
+struct Folder(std::path::PathBuf);
+
+impl Drop for Folder {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+fn record_line(n: usize, printer: Option<&str>, file: &str) -> Value {
+    let mut report = json!({
+        "id": format!("diag-2026122{n}T120000Z-000"),
+        "at": format!("2026-12-2{n}T12:00:00Z"),
+        "printer": printer,
+        "file": file,
+        "model": "m",
+        "evidence": {"notes": "strings", "findings": []},
+        "diagnosis": serde_json::to_value(diagnosis()).unwrap(),
+    });
+    report["diagnosis"]["agreement"]["primary"] = json!("stringing");
+    report
+}
+
+/// The real backend over an old JSON Lines record of four reports.
+fn kept(name: &str) -> (Folder, App<Live>) {
+    let dir = scratch_dir(name);
+    let record = dir.join("diagnoses.jsonl");
+    let lines: String = [
+        record_line(1, Some("voron"), "cats.gcode"),
+        record_line(2, Some("mini"), "benchy.gcode"),
+        record_line(3, Some("voron"), "benchy.gcode"),
+        record_line(4, None, "loose.gcode"),
+    ]
+    .iter()
+    .map(|r| format!("{r}\n"))
+    .collect();
+    std::fs::write(&record, lines).unwrap();
+    let mut cfg = config();
+    cfg.web.record_path = Some(record.display().to_string());
+    (Folder(dir), App::new(Live::from_config(cfg)))
+}
+
+fn del(path: &str) -> Request<Body> {
+    Request::delete(path).body(Body::empty()).unwrap()
+}
+
+#[tokio::test]
+async fn an_old_record_is_searched_filtered_and_paged() {
+    let (_dir, app) = kept("reports-list");
+    let (status, _, all) = call(app.clone(), get("/api/reports")).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!((&all["total"], &all["all"]), (&json!(4), &json!(4)));
+    assert_eq!(all["reports"][0]["file"], "loose.gcode", "newest first");
+    assert_eq!(
+        all["printers"],
+        json!([{"name": "", "count": 1}, {"name": "mini", "count": 1}, {"name": "voron", "count": 2}])
+    );
+    let total = |path: &'static str| {
+        let app = app.clone();
+        async move { call(app, get(path)).await.2["total"].clone() }
+    };
+    assert_eq!(total("/api/reports?q=benchy").await, 2);
+    assert_eq!(total("/api/reports?q=benchy&printer=voron").await, 1);
+    assert_eq!(
+        total("/api/reports?printer=").await,
+        1,
+        "made with no printer"
+    );
+    assert_eq!(total("/api/reports?q=2026-12-22&tz=-300").await, 1);
+    assert_eq!(
+        total("/api/reports?q=%27%20OR%201%3D1%20--").await,
+        0,
+        "a word, not SQL"
+    );
+    let (_, _, page) = call(app.clone(), get("/api/reports?limit=2&offset=2")).await;
+    assert_eq!(page["reports"].as_array().unwrap().len(), 2);
+    assert_eq!(page["has_more"], false);
+    let (_, _, one) = call(app, get("/api/reports/diag-20261221T120000Z-000")).await;
+    assert_eq!(one["file"], "cats.gcode");
+    assert!(one["text"].as_str().unwrap().contains("Summary"));
+}
+
+#[tokio::test]
+async fn a_deleted_report_is_gone_from_the_api_and_the_folder() {
+    let (dir, app) = kept("reports-delete");
+    let one = "/api/reports/diag-20261221T120000Z-000";
+    let (status, _, body) = call(app.clone(), del(one)).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["deleted"][0], "diag-20261221T120000Z-000");
+    assert_eq!(call(app.clone(), get(one)).await.0, StatusCode::NOT_FOUND);
+    assert_eq!(call(app.clone(), del(one)).await.0, StatusCode::NOT_FOUND);
+    for f in std::fs::read_dir(&dir.0).unwrap() {
+        let bytes = std::fs::read(f.unwrap().path()).unwrap();
+        assert!(!String::from_utf8_lossy(&bytes).contains("cats.gcode"));
+    }
+    let two =
+        json!({"ids": ["diag-20261222T120000Z-000", "diag-20261223T120000Z-000", "diag-none"]});
+    let (_, _, body) = call(app.clone(), post("/api/reports/delete", two)).await;
+    assert_eq!(body["deleted"].as_array().unwrap().len(), 2);
+    let (_, _, left) = call(app.clone(), get("/api/reports")).await;
+    assert_eq!(left["all"], 1);
+    let (status, _, _) = call(app.clone(), post("/api/reports/delete", json!({"ids": []}))).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+}
+
+#[tokio::test]
+async fn a_service_that_keeps_nothing_can_still_search_and_delete_what_it_holds() {
+    let app = app();
+    let ask = json!({"printer": "voron", "filename": "benchy.gcode"});
+    let (status, _, _) = call(app.clone(), post("/api/diagnose", ask)).await;
+    assert_eq!(status, StatusCode::OK);
+    let (_, _, hit) = call(app.clone(), get("/api/reports?q=BENCHY&printer=voron")).await;
+    assert_eq!(hit["total"], 1);
+    let (_, _, miss) = call(app.clone(), get("/api/reports?q=cats")).await;
+    assert_eq!((&miss["total"], &miss["all"]), (&json!(0), &json!(1)));
+    assert_eq!(
+        call(app.clone(), del("/api/reports/diag-test")).await.0,
+        StatusCode::OK
+    );
+    let (_, _, none) = call(app, get("/api/reports")).await;
+    assert_eq!(none["all"], 0);
+}
+
+#[tokio::test]
+async fn a_folder_that_cannot_be_written_is_said_and_not_shown_as_no_reports() {
+    let dir = Folder(scratch_dir("reports-broken"));
+    std::fs::write(dir.0.join("file"), "x").unwrap();
+    let mut cfg = config();
+    cfg.web.record_path = Some(dir.0.join("file/diagnoses.jsonl").display().to_string());
+    let live = Live::from_config(cfg);
+    assert!(live.open_reports().is_err());
+    let (status, _, body) = call(App::new(live), get("/api/reports")).await;
+    assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
+    assert!(body["error"].as_str().unwrap().contains("file"), "{body}");
+}
+
+#[tokio::test]
+async fn another_websites_page_cannot_change_anything() {
+    let with = |headers: &[(&str, &str)]| {
+        let mut req = Request::post("/api/settings/reset").header("host", "ivara.local:8130");
+        for (k, v) in headers {
+            req = req.header(*k, *v);
+        }
+        req.body(Body::empty()).unwrap()
+    };
+    for (headers, allowed) in [
+        (&[][..], true),
+        (&[("origin", "http://ivara.local:8130")], true),
+        (&[("origin", "http://evil.example")], false),
+        (&[("origin", "null")], false),
+        (&[("origin", "http://ivara.local:9000")], false),
+        (
+            &[
+                ("sec-fetch-site", "cross-site"),
+                ("origin", "http://ivara.local:8130"),
+            ],
+            false,
+        ),
+        (
+            &[
+                ("sec-fetch-site", "same-origin"),
+                ("origin", "https://prints.example"),
+            ],
+            true,
+        ),
+        (
+            &[
+                ("origin", "https://prints.example"),
+                ("x-forwarded-host", "prints.example"),
+            ],
+            true,
+        ),
+    ] {
+        let (status, _, _) = call(app(), with(headers)).await;
+        assert_eq!(status == StatusCode::OK, allowed, "{headers:?} -> {status}");
+        assert!(allowed || status == StatusCode::FORBIDDEN);
+    }
+    // Reading is not a change: a link to the page has to work from anywhere.
+    let read = Request::get("/api/reports")
+        .header("origin", "http://evil.example")
+        .body(Body::empty())
+        .unwrap();
+    assert_eq!(call(app(), read).await.0, StatusCode::OK);
+}
+
+#[tokio::test]
+async fn a_curve_is_removed_and_a_filament_kept_from_the_console() {
+    let dir = Folder(scratch_dir("curve"));
+    let mut cfg = config();
+    cfg.web.record_path = None;
+    cfg.printers[0].flow_ceiling_curve = vec![[220.0, 12.0], [260.0, 21.0]];
+    let reg = Registry::in_memory_at(cfg, dir.0.join("settings.json"));
+    let app = App::new(Live::new(reg));
+    let printers = json!([{"name": "voron", "url": "http://10.0.0.5:7125"}]);
+    let points = |v: &Value| v["printers"][0]["ceiling_curve_points"].clone();
+    let (_, _, v) = call(
+        app.clone(),
+        post("/api/settings", json!({"printers": printers})),
+    )
+    .await;
+    assert_eq!(points(&v), 2, "not mentioned, kept");
+    let patch = json!({
+        "printers": printers, "clear_curves": ["voron"],
+        "filaments": [{"name": "ERYONE ASA-CF", "nozzle_temp_c": 260, "max_speed_mm_s": 100}],
+    });
+    let (_, _, v) = call(app.clone(), post("/api/settings", patch)).await;
+    assert_eq!(points(&v), 0);
+    assert_eq!(v["filaments"][0]["nozzle_temp_c"], 260.0);
+    let bad = json!({"filaments": [{"name": ""}]});
+    assert_eq!(
+        call(app, post("/api/settings", bad)).await.0,
+        StatusCode::BAD_REQUEST
+    );
 }

@@ -135,6 +135,26 @@ pub fn same_address(a: &str, b: &str) -> bool {
     !tidy(a).is_empty() && tidy(a) == tidy(b)
 }
 
+/// What a filament's maker says about it: the numbers on the spool or in its
+/// data sheet.
+///
+/// A G-code file carries the profile's temperature range and nothing about
+/// speed, and both are whatever the profile's author typed. The maker's own
+/// figures are the limit those should be held against, and only a person with
+/// the spool in hand has them.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct Filament {
+    /// The filament profile's name in the slicer, or the start or middle of it:
+    /// `ERYONE ASA-CF` covers `ERYONE ASA-CF Black`.
+    pub name: String,
+    /// The nozzle temperature the maker recommends or tested at, °C.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub nozzle_temp_c: Option<f64>,
+    /// The fastest the maker says to print it, mm/s.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_speed_mm_s: Option<f64>,
+}
+
 /// The model endpoint. Speaks the OpenAI **Responses API** (`POST
 /// {base_url}/responses`) because that is what current llama.cpp, Ollama,
 /// LM Studio and vLLM all expose or can expose, and because it is the shape
@@ -239,8 +259,9 @@ impl Llm {
 /// The HTTP surface.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Web {
-    /// `host:port`. `0.0.0.0` by default because the intended deployment is a
-    /// container on a LAN; set `127.0.0.1` if it should stay local.
+    /// `host:port`. This computer only by default: there is no sign-in, so
+    /// being reachable from the network is something to ask for. The container
+    /// image asks for it (`PRINTLAB_BIND`), and its published port decides.
     #[serde(default = "default_bind")]
     pub bind: String,
     /// Most photos accepted per diagnosis.
@@ -253,7 +274,9 @@ pub struct Web {
     /// discarded; it is never sent to the model.
     #[serde(default = "default_max_gcode_bytes")]
     pub max_gcode_bytes: usize,
-    /// Path for the append-only JSONL of diagnoses. `None` disables recording.
+    /// Where reports are kept: a SQLite file beside this path, with the same
+    /// name and `.db`. A JSON Lines record at the path itself is read in when
+    /// the service starts. `None` keeps nothing.
     #[serde(default = "default_record_path")]
     pub record_path: Option<String>,
     /// Also store uploaded images on disk next to the record, so a corpus can be
@@ -263,7 +286,7 @@ pub struct Web {
 }
 
 fn default_bind() -> String {
-    "0.0.0.0:8130".into()
+    "127.0.0.1:8130".into()
 }
 fn default_max_images() -> usize {
     6
@@ -296,6 +319,9 @@ impl Default for Web {
 pub struct Config {
     /// Every printer the service may talk to. At least one.
     pub printers: Vec<Printer>,
+    /// What the makers of the filaments in use say about them.
+    #[serde(default)]
+    pub filaments: Vec<Filament>,
     /// The model endpoint.
     pub llm: Llm,
     /// HTTP settings.
@@ -355,6 +381,7 @@ impl Config {
         let llm_url = get("PRINTLAB_LLM_BASE_URL").unwrap_or_default();
         let mut cfg = Self {
             printers: parse_printers(&printers)?,
+            filaments: Vec::new(),
             llm: Llm {
                 base_url: llm_url,
                 model: get("PRINTLAB_MODEL").unwrap_or_else(|| "gpt-4o".into()),
@@ -564,6 +591,34 @@ impl Config {
                 }
             }
         }
+        for (i, f) in self.filaments.iter().enumerate() {
+            let name = f.name.trim().to_lowercase();
+            if name.is_empty() {
+                return Err(Error::Invalid("a filament needs its profile's name".into()));
+            }
+            if self.filaments[..i]
+                .iter()
+                .any(|o| o.name.trim().to_lowercase() == name)
+            {
+                return Err(Error::Invalid(format!("duplicate filament {:?}", f.name)));
+            }
+            if f.nozzle_temp_c
+                .is_some_and(|t| !(150.0..=500.0).contains(&t))
+            {
+                return Err(Error::Invalid(format!(
+                    "filament {}: its nozzle temperature is between 150 and 500 °C",
+                    f.name
+                )));
+            }
+            if f.max_speed_mm_s
+                .is_some_and(|s| !(1.0..=2000.0).contains(&s))
+            {
+                return Err(Error::Invalid(format!(
+                    "filament {}: its top speed is between 1 and 2000 mm/s",
+                    f.name
+                )));
+            }
+        }
         // An endpoint is optional at boot (the console sets it), but a half-set
         // one is a mistake worth naming: URL with no model means nobody chose
         // which model to ask.
@@ -633,6 +688,7 @@ impl Config {
                 flow_ceiling_curve: Vec::new(),
                 allow_print_start: false,
             }],
+            filaments: Vec::new(),
             llm: Llm {
                 base_url: "http://127.0.0.1:1/v1".into(),
                 model: "none".into(),
@@ -655,6 +711,17 @@ impl Config {
     #[must_use]
     pub fn printer(&self, name: &str) -> Option<&Printer> {
         self.printers.iter().find(|p| p.name == name)
+    }
+
+    /// The maker's figures for a filament profile: the entry whose name is in
+    /// the profile's, and the longest of them when there are several.
+    #[must_use]
+    pub fn filament_for(&self, profile: &str) -> Option<&Filament> {
+        let profile = profile.trim().trim_matches('"').to_lowercase();
+        self.filaments
+            .iter()
+            .filter(|f| profile.contains(&f.name.trim().to_lowercase()))
+            .max_by_key(|f| f.name.trim().len())
     }
 
     /// The melt ceiling to grade `printer`'s G-code against, plus whether it came
@@ -1106,6 +1173,7 @@ mod tests {
         // This is the container's whole configuration path: no file at all.
         let mut cfg = Config {
             printers: vec![cfg_printer()],
+            filaments: vec![],
             llm: cfg().llm,
             web: Web::default(),
             flow_ceiling_mm3_s: 14.0,
@@ -1245,4 +1313,26 @@ fn an_empty_environment_is_bootable_but_not_ready() {
     half.llm.model = String::new();
     let err = half.validate().unwrap_err().to_string();
     assert!(err.contains("llm.model"), "{err}");
+}
+
+#[test]
+fn a_filament_is_found_by_the_name_in_its_profile() {
+    let mut c = Config::offline();
+    let f = |name: &str, t: f64| Filament {
+        name: name.into(),
+        nozzle_temp_c: Some(t),
+        max_speed_mm_s: None,
+    };
+    c.filaments = vec![f("ERYONE", 250.0), f("eryone asa-cf", 260.0)];
+    c.validate().unwrap();
+    let t = |p: &str| c.filament_for(p).and_then(|f| f.nozzle_temp_c);
+    assert_eq!(t("ERYONE ASA-CF Black"), Some(260.0), "the closest name");
+    assert_eq!(t("\"Eryone PLA\""), Some(250.0));
+    assert_eq!(t("Generic ASA"), None);
+    c.filaments.push(f(" Eryone ", 240.0));
+    assert!(c.validate().is_err(), "twice the same");
+    c.filaments = vec![f("x", 26.0)];
+    assert!(c.validate().is_err());
+    c.filaments = vec![f("  ", 260.0)];
+    assert!(c.validate().is_err(), "an empty name is in every profile");
 }

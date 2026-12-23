@@ -11,9 +11,25 @@
 //! and the page shows them to the person under "measured", apart from anything
 //! the model inferred.
 
+use pl_config::Filament;
 use pl_gcode::features::{Features, UnsupportedLayer};
 use pl_gcode::{Feature, SlicerInfo};
 use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+
+/// A change a finding calls for by itself, with no judgement left to make.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Suggested {
+    /// Catalog setting.
+    pub setting: String,
+    /// The number or the option.
+    pub value: Value,
+    /// Why this value.
+    pub why: String,
+    /// True for a value the maker states: it stands in place of a model's.
+    #[serde(default)]
+    pub makers: bool,
+}
 
 /// A fact about the file that bears on why the print failed.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -35,6 +51,9 @@ pub struct Finding {
     /// Something to do that is not a setting.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub advice: Option<String>,
+    /// The changes it calls for by itself.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub suggests: Vec<Suggested>,
     /// The rule of the method it applies, a [`crate::method::Principle`] id.
     pub principle: String,
 }
@@ -56,8 +75,48 @@ fn finding(id: &str, weight: &str, principle: &str, text: String, means: &str) -
         settings: Vec::new(),
         rules_out: Vec::new(),
         advice: None,
+        suggests: Vec::new(),
         principle: principle.to_string(),
     }
+}
+
+impl Finding {
+    fn suggest(&mut self, setting: &str, value: Value, why: String) {
+        self.suggests.push(Suggested {
+            setting: setting.into(),
+            value,
+            why,
+            makers: false,
+        });
+    }
+}
+
+/// How far over the maker's temperature is worth a change, °C.
+const OVER_MAKERS_C: f64 = 5.0;
+
+/// The fastest the walls and infill usually go, mm/s, and the flow the widest
+/// of those lines needs at `speed`, mm³/s.
+fn main_lines(feats: &Features, speed: f64) -> Option<(f64, f64)> {
+    let main: Vec<_> = feats
+        .by_feature
+        .iter()
+        .filter(|f| {
+            matches!(
+                f.feature,
+                Feature::OuterWall
+                    | Feature::InnerWall
+                    | Feature::SparseInfill
+                    | Feature::SolidInfill
+            ) && f.speed_mm_s > 0.0
+                && f.flow_mm3_s > 0.0
+        })
+        .collect();
+    let fastest = main.iter().map(|f| f.speed_mm_s).fold(0.0, f64::max);
+    let area = main
+        .iter()
+        .map(|f| f.flow_mm3_s / f.speed_mm_s)
+        .fold(0.0, f64::max);
+    (fastest > 0.0).then_some((fastest, area * speed))
 }
 
 /// A count with thousands separators: `8,409`.
@@ -159,6 +218,17 @@ pub fn findings(
     slicer: &SlicerInfo,
     ceiling: Option<(f64, bool)>,
 ) -> Vec<Finding> {
+    findings_with(feats, slicer, ceiling, None)
+}
+
+/// [`findings`], with what the filament's maker says about it.
+#[must_use]
+pub fn findings_with(
+    feats: &Features,
+    slicer: &SlicerInfo,
+    ceiling: Option<(f64, bool)>,
+    maker: Option<&Filament>,
+) -> Vec<Finding> {
     let mut out = Vec::new();
     let peak = printed_peak(feats);
 
@@ -200,9 +270,17 @@ pub fn findings(
                 .unwrap_or_default(),
             flow.over_layer + 1
         );
+        let assumed = ceiling.is_some_and(|(_, measured)| !measured);
         // With a measured curve the ceiling moves with the temperature, and
         // the number to name is the one in force where the move was printed.
-        let mut text = if (flow.over_ceiling_mm3_s - flow.ceiling_mm3_s).abs() < 0.05 {
+        let text = if assumed {
+            format!(
+                "{} moves ({share}) ask for more than {} mm³/s, which is an assumed ceiling: nobody has measured what this hotend melts. The most is {:.1} mm³/s{place}.",
+                count(flow.violating_moves),
+                plain(flow.ceiling_mm3_s),
+                flow.over_mm3_s,
+            )
+        } else if (flow.over_ceiling_mm3_s - flow.ceiling_mm3_s).abs() < 0.05 {
             format!(
                 "{} moves ({share}) ask for more than the {} mm³/s this hotend melts; the most is {:.1} mm³/s{place}.",
                 count(flow.violating_moves),
@@ -217,16 +295,26 @@ pub fn findings(
                 flow.over_ceiling_mm3_s,
             )
         };
-        if ceiling.is_some_and(|(_, measured)| !measured) {
-            text.push_str(" That ceiling is assumed, not measured for this hotend.");
-        }
         let mut f = finding(
             "flow_over_ceiling",
-            if flow.violation_rate >= 0.02 { "high" } else { "medium" },
+            if flow.violation_rate >= 0.02 && !assumed {
+                "high"
+            } else {
+                "medium"
+            },
             "against_a_limit",
             text,
-            "The hotend cannot melt what those moves ask for, so they come out thin whatever else is right.",
+            if assumed {
+                "If the assumed number is right those moves come out thin. The file cannot say whether it is right, so this alone does not show under-extrusion."
+            } else {
+                "The hotend cannot melt what those moves ask for, so they come out thin whatever else is right."
+            },
         );
+        if assumed {
+            f.advice = Some(
+                "Measure it with OrcaSlicer's max flow rate calibration, then enter it under Settings as this printer's hotend limit.".into(),
+            );
+        }
         f.settings.push("filament_max_volumetric_speed".into());
         if let Some(key) = flow.max_feature.and_then(speed_setting) {
             f.settings.push(key.into());
@@ -264,8 +352,70 @@ pub fn findings(
         }
     }
 
-    // Temperature against the range in the filament profile.
-    if let Some(temp) = slicer.number("nozzle_temperature") {
+    // What the file asks for against what the filament's maker says.
+    if let Some(m) = maker {
+        let name = m.name.trim();
+        if let (Some(temp), Some(own)) = (slicer.number("nozzle_temperature"), m.nozzle_temp_c) {
+            if temp >= own + OVER_MAKERS_C {
+                let mut f = finding(
+                    "over_makers_temperature",
+                    "high",
+                    "against_a_limit",
+                    format!(
+                        "The nozzle is set to {} °C. The maker of {name} gives {} °C.",
+                        plain(temp),
+                        plain(own)
+                    ),
+                    "Hotter plastic runs by itself: more ooze on every trip, and softer small features.",
+                );
+                f.settings.push("nozzle_temperature".into());
+                f.suggest(
+                    "nozzle_temperature",
+                    json!(own),
+                    format!("{} °C is the maker's own figure for {name}; this file was sliced at {} °C. Cooler plastic runs less by itself on the trips.", plain(own), plain(temp)),
+                );
+                f.suggests.iter_mut().for_each(|s| s.makers = true);
+                out.push(f);
+            }
+        }
+        if let Some((top, (fastest, flow))) = m
+            .max_speed_mm_s
+            .and_then(|top| main_lines(feats, top).map(|l| (top, l)))
+            .filter(|(top, (fastest, _))| *fastest > top * 1.05)
+        {
+            let flow = (flow * 2.0).round() / 2.0;
+            let mut f = finding(
+                "over_makers_speed",
+                "high",
+                "against_a_limit",
+                format!(
+                    "Walls and infill run at up to {} mm/s. The maker of {name} gives {} mm/s at most, which is {} mm³/s at this line size.",
+                    plain(fastest),
+                    plain(top),
+                    plain(flow)
+                ),
+                "Faster than the maker's range the plastic has less time to melt and to stick, and pressure builds up in the nozzle that oozes out on the next trip.",
+            );
+            f.settings.push("filament_max_volumetric_speed".into());
+            if slicer
+                .number("filament_max_volumetric_speed")
+                .is_none_or(|now| now > flow)
+            {
+                f.suggest(
+                    "filament_max_volumetric_speed",
+                    json!(flow),
+                    format!("{} mm³/s is {} mm/s at this file's line size, the top of the maker's range for {name}. It slows every line that would go faster.", plain(flow), plain(top)),
+                );
+            }
+            f.suggests.iter_mut().for_each(|s| s.makers = true);
+            out.push(f);
+        }
+    }
+
+    // Temperature against the range in the filament profile, where the maker's
+    // own figure has not said it better.
+    let said = out.iter().any(|f| f.id == "over_makers_temperature");
+    if let Some(temp) = slicer.number("nozzle_temperature").filter(|_| !said) {
         let low = slicer.number("nozzle_temperature_range_low").unwrap_or(0.0);
         let high = slicer
             .number("nozzle_temperature_range_high")
@@ -323,8 +473,18 @@ pub fn findings(
             ),
             "Every trip is time for the nozzle to ooze, and where it lands is where a string or a blob shows.",
         );
-        f.settings.push("print_sequence".into());
+        f.settings.push("part_placement".into());
         f.advice = Some("Arrange the parts side by side, so a trip is one part wide.".into());
+        f.suggest(
+            "part_placement",
+            json!("side by side"),
+            format!(
+                "The nozzle crosses {} to {} of bed {} times. Side by side, each of those trips is about one part wide, with nothing else about the print changed.",
+                plain(b.shortest_mm.round()),
+                length(b.longest_mm),
+                count(b.count)
+            ),
+        );
         out.push(f);
 
         // The least any of them was pulled back: "retracted" at its weakest.
@@ -412,6 +572,26 @@ pub fn findings(
                 "sparse_infill_density".into(),
                 "internal_solid_infill_speed".into(),
             ];
+            // Lightning grows only under the top it holds up, and leaves the
+            // solid layers in between over air. That is the pattern's nature,
+            // so the pattern is what changes.
+            if slicer.get("sparse_infill_pattern") == Some("lightning") {
+                f.suggest(
+                    "sparse_infill_pattern",
+                    json!("gyroid"),
+                    format!("{} of a solid layer at z {} mm has nothing under it. Lightning leaves the inside empty; gyroid is there on every layer. Slice again and run this check on the new file before printing: the length over nothing is the number that has to fall.", length(worst.over_air_mm), plain(worst.z_mm)),
+                );
+                if slicer
+                    .percent("sparse_infill_density")
+                    .is_some_and(|d| d < 0.195)
+                {
+                    f.suggest(
+                        "sparse_infill_density",
+                        json!(20),
+                        "Goes with the change of pattern: closer lines leave shorter gaps for the solid layer to cross. 20% is a starting point, not a measured value; the re-sliced file will show whether it is enough.".into(),
+                    );
+                }
+            }
             out.push(f);
         }
 
@@ -472,6 +652,13 @@ pub fn findings(
         if generator != Some("arachne") {
             f.settings.push("wall_generator".into());
         }
+        if generator == Some("classic") {
+            f.suggest(
+                "wall_generator",
+                json!("arachne"),
+                format!("Classic walls have one width, and {} short pieces of gap fill are what did not fit. Arachne varies the width instead. The re-sliced file will show how many pieces are left.", count(g.pieces)),
+            );
+        }
         f.settings.push("gap_infill_speed".into());
         out.push(f);
     }
@@ -507,6 +694,13 @@ pub fn findings(
             if avoid != Some(true) {
                 f.settings.push("reduce_crossing_wall".into());
             }
+            if avoid == Some(false) {
+                f.suggest(
+                    "reduce_crossing_wall",
+                    json!("on"),
+                    format!("Trips cross an outer wall {} times. With this on, the nozzle goes round where it can.", count(w.crossings)),
+                );
+            }
             out.push(f);
         }
 
@@ -520,7 +714,9 @@ pub fn findings(
                 if slicer.flag("enable_pressure_advance") == Some(false) {
                     text.push_str(" Pressure advance is switched off in the filament profile.");
                 } else {
-                    text.push_str(&format!(" Pressure advance is {pa}."));
+                    text.push_str(&format!(
+                        " Pressure advance is {pa}; the file does not say whether that was measured for this filament."
+                    ));
                 }
             }
             let mut f = finding(
@@ -720,12 +916,61 @@ mod tests {
         let (feats, slicer) = study(&plate(), Some(8.0));
         let all = findings(&feats, &slicer, Some((8.0, false)));
         let f = by_id(&all, "flow_over_ceiling");
+        assert!(
+            f.text.contains("8 mm³/s, which is an assumed"),
+            "{}",
+            f.text
+        );
+        assert_eq!(
+            f.weight, "medium",
+            "an assumed limit cannot be the main fact"
+        );
+        assert!(
+            f.means.contains("does not show under-extrusion"),
+            "{}",
+            f.means
+        );
+        assert!(f.advice.as_deref().unwrap().contains("Settings"));
+        let all = findings(&feats, &slicer, Some((8.0, true)));
+        let f = by_id(&all, "flow_over_ceiling");
         assert!(f.text.contains("8 mm³/s this hotend melts"), "{}", f.text);
-        assert!(f.text.contains("assumed"), "{}", f.text);
+        assert_eq!(f.weight, "high");
+        assert!(f.advice.is_none());
         assert!(f
             .settings
             .contains(&"filament_max_volumetric_speed".to_string()));
         assert_eq!(by_id(&all, "limit_limits_nothing").weight, "high");
+    }
+
+    #[test]
+    fn the_makers_figures_become_findings_with_the_numbers_to_set() {
+        let (feats, slicer) = study(&plate(), None);
+        let maker = Filament {
+            name: "Generic ASA-CF".into(),
+            nozzle_temp_c: Some(260.0),
+            max_speed_mm_s: Some(100.0),
+        };
+        let all = findings_with(&feats, &slicer, None, Some(&maker));
+        let t = by_id(&all, "over_makers_temperature");
+        assert!(
+            t.text.contains("280 °C") && t.text.contains("260 °C"),
+            "{}",
+            t.text
+        );
+        assert_eq!(t.suggests[0].value, json!(260.0));
+        assert!(t.suggests[0].makers);
+        let s = by_id(&all, "over_makers_speed");
+        // 1.2 mm of filament over 30 mm of line, at 100 mm/s.
+        assert_eq!(s.suggests[0].value, json!(9.5), "{}", s.text);
+        // Within the maker's figures there is nothing to say.
+        let easy = Filament {
+            nozzle_temp_c: Some(278.0),
+            max_speed_mm_s: Some(300.0),
+            ..maker
+        };
+        assert!(!findings_with(&feats, &slicer, None, Some(&easy))
+            .iter()
+            .any(|f| f.id.starts_with("over_makers")));
     }
 
     #[test]
@@ -747,6 +992,14 @@ mod tests {
                 f.id,
                 f.principle
             );
+            for s in &f.suggests {
+                assert!(
+                    f.settings.contains(&s.setting),
+                    "{} suggests {}",
+                    f.id,
+                    s.setting
+                );
+            }
             for key in f.settings.iter().chain(&f.rules_out) {
                 assert!(
                     pl_orca::find(key).is_some_and(|s| s.key == key.as_str()),

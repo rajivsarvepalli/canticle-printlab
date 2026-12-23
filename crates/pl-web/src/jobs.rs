@@ -89,12 +89,17 @@ impl Job {
     }
 }
 
+/// Deleted reports remembered, so that a run which finishes writing one down
+/// after it was deleted does not bring it back.
+const KEEP_DELETED: usize = 256;
+
 /// The jobs of this process, and the reports it has produced.
 #[derive(Debug, Default)]
 pub struct Jobs {
     order: VecDeque<String>,
     by_id: HashMap<String, Job>,
     reports: VecDeque<Value>,
+    deleted: VecDeque<String>,
     seq: u64,
 }
 
@@ -155,9 +160,14 @@ impl Jobs {
 
     /// Record how a run ended.
     pub fn finish(&mut self, id: &str, outcome: Outcome) {
-        if let Outcome::Done(report) = &outcome {
-            self.remember(report.clone());
-        }
+        let outcome = match outcome {
+            Outcome::Done(report) if self.is_deleted(&report) => Self::gone(),
+            Outcome::Done(report) => {
+                self.remember(report.clone());
+                Outcome::Done(report)
+            }
+            other => other,
+        };
         if let Some(job) = self.by_id.get_mut(id) {
             job.took_s = Some(job.started.elapsed().as_secs_f64());
             job.outcome = outcome;
@@ -166,8 +176,44 @@ impl Jobs {
 
     /// Keep a finished report for the list of recent runs.
     pub fn remember(&mut self, report: Value) {
+        if self.is_deleted(&report) {
+            return;
+        }
         self.reports.push_front(report);
         self.reports.truncate(KEEP_REPORTS);
+    }
+
+    /// What a job whose report was deleted ended as.
+    fn gone() -> Outcome {
+        Outcome::Failed {
+            status: 410,
+            error: "this report was deleted".into(),
+        }
+    }
+
+    fn is_deleted(&self, report: &Value) -> bool {
+        report
+            .get("id")
+            .and_then(Value::as_str)
+            .is_some_and(|id| self.deleted.iter().any(|d| d == id))
+    }
+
+    /// Drop every copy of a report: the list's, and the one its job answers
+    /// with. Returns whether there was one.
+    pub fn forget(&mut self, report_id: &str) -> bool {
+        let is = |r: &Value| r.get("id").and_then(Value::as_str) == Some(report_id);
+        let before = self.reports.len();
+        self.reports.retain(|r| !is(r));
+        let mut found = self.reports.len() < before;
+        for job in self.by_id.values_mut() {
+            if matches!(&job.outcome, Outcome::Done(r) if is(r)) {
+                job.outcome = Self::gone();
+                found = true;
+            }
+        }
+        self.deleted.push_front(report_id.to_string());
+        self.deleted.truncate(KEEP_DELETED);
+        found
     }
 
     /// One job.
@@ -214,6 +260,27 @@ mod tests {
         assert_eq!(seen["report"]["id"], "diag-1");
         assert_eq!(jobs.report("diag-1").unwrap()["id"], "diag-1");
         assert!(jobs.report("diag-2").is_none());
+    }
+
+    #[test]
+    fn a_deleted_report_is_nowhere_and_does_not_come_back() {
+        let mut jobs = Jobs::default();
+        let done = jobs.start(None, None, 1);
+        jobs.finish(&done, Outcome::Done(json!({"id": "diag-1"})));
+        let late = jobs.start(None, None, 1);
+        assert!(jobs.forget("diag-1"));
+        assert!(
+            !jobs.forget("diag-2"),
+            "not here yet: its run is still writing"
+        );
+        jobs.finish(&late, Outcome::Done(json!({"id": "diag-2"})));
+        jobs.remember(json!({"id": "diag-2"}));
+        assert!(jobs.reports().is_empty());
+        for id in [&done, &late] {
+            let seen = jobs.get(id).unwrap().to_json();
+            assert_eq!(seen["http_status"], 410);
+            assert!(seen.get("report").is_none());
+        }
     }
 
     #[test]

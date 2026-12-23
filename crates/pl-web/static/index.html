@@ -183,6 +183,7 @@
         </header>
         <ol id="run-steps" class="stages" aria-live="polite"></ol>
         <p id="run-clock" class="clock"></p>
+        <p id="run-usual" class="sub"></p>
         <p id="run-note" class="hint">
           You can lock your phone or leave this page. The report will be waiting under
           Reports.
@@ -208,7 +209,36 @@
           <h1>Reports</h1>
           <p id="reports-note" class="lede"></p>
         </header>
+        <form id="reports-find" class="finder" role="search" novalidate hidden>
+          <label class="finder-text">
+            <span class="visually-hidden">Search reports</span>
+            <input
+              id="reports-search"
+              type="search"
+              placeholder="File, fault, note or 2026-12-22"
+              autocomplete="off"
+              autocapitalize="off"
+              enterkeyhint="search"
+            />
+          </label>
+          <label class="finder-printer">
+            <span class="visually-hidden">Printer</span>
+            <select id="reports-printer"></select>
+          </label>
+        </form>
+        <div id="reports-head" class="list-foot" hidden>
+          <span id="reports-count" class="sub" role="status"></span>
+          <button type="button" id="reports-select" class="btn quiet" aria-pressed="false">Select</button>
+        </div>
         <div id="reports" class="reports"></div>
+        <div class="list-foot">
+          <button type="button" id="reports-more" class="btn" hidden>Show more</button>
+        </div>
+        <div id="reports-bar" class="actionbar" hidden>
+          <p id="reports-picked" class="actionbar-text" role="status"></p>
+          <button type="button" id="reports-cancel" class="btn">Cancel</button>
+          <button type="button" id="reports-delete" class="btn danger" disabled>Delete</button>
+        </div>
       </section>
 
       <!-- ============================================================== method -->
@@ -313,6 +343,13 @@
                   </label>
                   <span class="field-help" id="s-timeout-help">For each answer.</span>
                 </div>
+                <div class="field">
+                  <label>
+                    <span class="field-label">Longest answer, tokens</span>
+                    <input id="s-tokens" type="number" min="500" max="65536" step="100" inputmode="numeric" aria-describedby="s-tokens-help" />
+                  </label>
+                  <span class="field-help" id="s-tokens-help">Raise it if answers are cut off, or if the model thinks before it answers.</span>
+                </div>
               </div>
               <label class="check">
                 <input id="s-images" type="checkbox" />
@@ -348,11 +385,22 @@
           </section>
 
           <section class="group">
+            <h2>Filaments</h2>
+            <p class="hint">
+              What the maker says, from the spool or its data sheet. A G-code file does not
+              carry it, and with it a report can give the maker's own numbers instead of a guess.
+            </p>
+            <div id="s-filaments" class="printers"></div>
+            <button type="button" id="s-add-filament" class="btn">Add a filament</button>
+          </section>
+
+          <section class="group">
             <h2>About this service</h2>
             <dl id="s-about" class="facts roomy"></dl>
             <p class="callout warn">
-              There is no sign-in. Anyone who can reach this page can read your file list
-              and change these settings. Keep it on your own network.
+              There is no sign-in. Anyone who can reach this page can read your file list,
+              delete reports, change these settings and start prints where that is allowed.
+              Keep it on your own network.
             </p>
             <div class="row">
               <a class="btn quiet" href="/api/doctor" target="_blank" rel="noreferrer">Connection report</a>
@@ -449,10 +497,14 @@
             </label>
           </div>
           <p class="field-help">
-            The hotend limit is what it can melt, measured. Left empty, reports call it
-            assumed.
+            The hotend limit is what it can melt, measured. OrcaSlicer's Calibration menu has
+            the print for it, Max flow rate: enter the flow where the surface first goes bad.
+            Left empty, a report has to assume a number and cannot blame the hotend.
           </p>
-          <p class="field-help p-curve" hidden></p>
+          <div class="p-curve" hidden>
+            <p class="field-help p-curve-text"></p>
+            <button type="button" class="btn quiet p-curve-clear">Remove the curve</button>
+          </div>
           <label class="field">
             <span class="field-label">Folder inside gcodes</span>
             <input class="p-root" type="text" autocapitalize="off" autocorrect="off" spellcheck="false" autocomplete="off" placeholder="all of it" />
@@ -468,6 +520,29 @@
           <p class="result p-result" role="status"></p>
         </div>
       </details>
+    </template>
+
+    <template id="tpl-filament">
+      <div class="printer filament">
+        <div class="printer-body">
+          <label class="field">
+            <span class="field-label">Name in the slicer</span>
+            <input class="f-name" type="text" autocapitalize="off" autocorrect="off" spellcheck="false" autocomplete="off" placeholder="ERYONE ASA-CF" />
+          </label>
+          <p class="field-help">The filament profile's name, or enough of it to tell it apart.</p>
+          <div class="grid2">
+            <label class="field">
+              <span class="field-label">Nozzle, °C</span>
+              <input class="f-temp" type="number" min="150" max="500" step="1" inputmode="numeric" placeholder="recommended or tested at" />
+            </label>
+            <label class="field">
+              <span class="field-label">Top speed, mm/s</span>
+              <input class="f-speed" type="number" min="1" max="2000" step="1" inputmode="numeric" placeholder="not known" />
+            </label>
+          </div>
+          <div class="row"><button type="button" class="btn quiet danger f-del">Remove</button></div>
+        </div>
+      </div>
     </template>
 
     <script src="/app.js"></script>

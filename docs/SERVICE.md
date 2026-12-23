@@ -56,7 +56,7 @@ One list, in code, feeds all three.
   ◀─── job id              pl-orca:  the setting catalog     ────▶  POST /v1/responses
   GET /api/jobs/{id}       pl-diagnose: aggregate N samples   ◀────  JSON verdict
   ◀─── stage, then         validate against the catalog and the file
-       the report          record one line to data/diagnoses.jsonl
+       the report          save it to data/diagnoses.db
 ```
 
 The diagnosis is a **job**. The page gets an id back at once and asks about it
@@ -67,7 +67,7 @@ loses nothing: the report is waiting under **Reports** when you come back.
 
 | Part | Size | Notes |
 |---|---|---|
-| System instructions | ~19 KB | the rules, the method, the fault graph, the 63-setting catalog |
+| System instructions | ~21 KB | the rules, the method, the fault graph, the 64-setting catalog |
 | Live Klipper state | < 2 KB | `configfile` sections that explain a defect: `[extruder] pressure_advance`, `[printer] max_accel`, nozzle diameter, shaper — plus current temperatures |
 | What the file was sliced with | ~3 KB | the catalog's settings as the file's own settings block has them: this is where "now" comes from |
 | What the file shows | 1–3 KB | the findings: each number held against its limit, heaviest first, as sentences |
@@ -245,12 +245,17 @@ Things the page does so that saving is safe:
   A printer is matched by its name, and a key goes only to the address it was
   saved for: rename a printer or give it a new address, and its key has to be
   typed again. The page says so beside the field before you save.
-- **A measured ceiling curve is kept too.** The page has no field for one. A
-  save copies it from the config file into the page's own settings, so to change
-  or remove it later, edit the config file and then press *Reset*. A printer
-  with a curve and no flat limit counts as measured: its limit field reads
-  *from the curve*, and its prints are held to the curve at the temperature
-  each move is printed at.
+- **A measured ceiling curve is kept too.** The page has no field for its
+  points. It says how many there are, and *Remove the curve* takes it away when
+  you save (`clear_curves: ["NAME"]` over the API); one that is only left out is
+  kept. A printer with a curve and no flat limit counts as measured: its limit
+  field reads *from the curve*, and its prints are held to the curve at the
+  temperature they are printed at.
+- **What a filament's maker says** goes under *Filaments*: the name its profile
+  has in the slicer (or enough of it), the nozzle temperature the maker
+  recommends or tested at, and the top speed. A G-code file carries neither. With
+  them a report holds the file against the maker's numbers and gives those
+  numbers as the change, instead of a model's guess.
 - **A test uses the saved key** for the saved address when you type none, and
   for no other address.
 - **Numbers are checked before they are sent.** Answers per diagnosis is a
@@ -331,13 +336,17 @@ cargo run --bin printlab -- serve --demo --static crates/pl-web/static
 
 ### Trust and exposure
 
-There is **no authentication**. It will happily serve your file list and — if you
-set `allow_print_start` — start a print. Keep it on the LAN. If it must be
+There is **no authentication**. It will happily serve your file list, delete your
+reports and — if you set `allow_print_start` — start a print. Run outside a
+container it listens on this computer only, until `web.bind`, `PRINTLAB_BIND` or
+`--bind` says otherwise; the image sets `0.0.0.0:8130`, and the port you publish
+decides who reaches it. Keep it on the LAN. If it must be
 reachable from outside, put a reverse proxy with auth in front:
 
 ```nginx
 location /printlab/ {
     proxy_pass http://127.0.0.1:8130/;
+    proxy_set_header X-Forwarded-Host $host;
     proxy_set_header Authorization "";      # do not forward your proxy auth
     client_max_body_size 64m;                # six phone photos
 }
@@ -383,8 +392,9 @@ is in its INPUT path — there, an allow rule genuinely is needed.
 | `/api/printers/{name}/history?limit=&offset=&q=` | GET | recent print jobs, newest first; default `limit=5`, `q` searches the last 200, and `searched` says how many it read (fewer when the history is shorter) |
 | `/api/jobs` | POST | start a diagnosis: the same body as `/api/diagnose`, answered at once with `202` and a job; `429` while three diagnoses are in flight, whichever route started them, since each holds its photos and its program until it ends |
 | `/api/jobs/{id}` | GET | where a job has got to (`stage`, `elapsed_s`), then its `report`, or its `error` and `http_status` |
-| `/api/reports?limit=` | GET | the newest reports, newest first, one row each |
-| `/api/reports/{id}` | GET | one report, as the diagnose route returned it |
+| `/api/reports` | GET | the kept reports, newest first: search, filter by printer, a page at a time |
+| `/api/reports/{id}` | GET, DELETE | one report as the diagnose route returned it; delete it for good |
+| `/api/reports/delete` | POST | delete several: `{"ids": [...]}`, 100 at most |
 | `/api/diagnose` | POST | the same diagnosis in one request: `{printer, filename, notes, images[], source?, gcode?}` → report; counts toward the same limit of three, as does the upload route below |
 | `/api/diagnose/upload` | POST | multipart: `printer`, `filename`, `notes`, `gcode`, `images` |
 | `/api/method` | GET | the rules a report follows, as the Method tab shows them |
@@ -401,8 +411,26 @@ A job is `{id, status, stage, samples, printer, file, elapsed_s}`. `status` is
 `running`, `done` or `failed`. `stage` is one of `reading`, `measuring`,
 `asking` (with `sample` and `of`) and `checking`. A failed job carries the
 `http_status` and `error` the one-request route would have answered with. Jobs
-are kept in memory; a finished report is also in the record file, which is
+are kept in memory; a finished report is also in the report store, which is
 where `/api/reports` finds it after a restart.
+
+`GET /api/reports` takes `q`, `printer`, `limit` (100 at most), `offset` and
+`tz`, and answers `{reports, total, all, offset, limit, has_more, printers}`.
+Every word in `q` has to appear, in any case and as part of a longer word: in
+the file name, the printer, the filament profile, the model, the summary, the
+faults, the changes, your notes or the id. The findings are not searched; every
+report on a file with walls mentions a wall. A `2026-12-22` or `2026-12` in `q`
+is a day or a month, on a clock `tz` minutes east of UTC. `printer=` with nothing
+after it means the reports made without a printer. `printers` counts the matches
+of each printer.
+
+A delete is for good: the row is overwritten on disk, the photos saved beside it
+go, and so does its line in the record it was read in from (§7).
+
+A request that changes something and says it comes from another website's page is
+refused with a 403. There is no sign-in, so without this any page open in a
+browser on your network could press the buttons. Behind a plain-http proxy that
+rewrites `Host`, pass the original on in `X-Forwarded-Host`.
 
 Every response carries `Content-Security-Policy` (the page's own script and
 stylesheet, nothing inline, nothing from elsewhere), `X-Content-Type-Options:
@@ -446,15 +474,21 @@ this order; on a wide screen the evidence sits beside the changes.
   to click through, and why. Everything after it is *only* worth trying after
   the first has been printed and looked at. *Now, read from the file* means the
   old value came from the file's own settings and not from the model. A change
-  the file argues against says so in a yellow box. Where a change can be tried
+  the file argues against says so in a yellow box. A change marked *from the
+  file* is one no answer named and a finding calls for by itself; *the maker's
+  figure* stands in place of the number the model gave. Where a change can be tried
   without slicing again, the Klipper line is there with a copy button.
 - **Check before you print** — things that cost no print and could change the
   plan: what to do, and what it means if it happens and if it does not.
+- **Numbers this report did without** — a melt ceiling that was assumed, a
+  filament whose maker's figures were never entered. Each has a button to the
+  field it belongs in, and goes away once it is filled.
 - **Ruled out** — settings not to spend a print on, each marked as measured from
   the file or as the model's reading.
 - **Still open** — the pair of causes this evidence cannot separate, the
-  measurement that would, and the cheapest test print the leading causes
-  disagree about, with the command that generates it.
+  measurement that would, and the prints that would settle it: OrcaSlicer's own
+  calibration for a number nobody measured, and the cheapest test the leading
+  causes disagree about, with the command that generates it.
 - **What the file shows** — the findings, computed from the G-code. A filled
   mark weighs most. These are facts about the file; nothing here was judged from
   a photograph.
@@ -468,8 +502,17 @@ this order; on a wide screen the evidence sits beside the changes.
   where its evidence came from. Treated as ordinal: the ordering is the signal,
   the number is decoration.
 
-At the bottom: copy the report as text, share it, print it, and the evidence in
-full.
+On a phone the last of these, and *Still open*, are a heading each until they are
+tapped.
+
+At the bottom: copy the report as text, share it, print it, the evidence in full,
+and *Delete this report*. **Reports** searches all of them, filters by printer,
+and deletes several at once with *Select*.
+
+A melt ceiling that is assumed cannot make under-extrusion the first cause. The
+model is told so, and an answer that does it anyway, with nothing but that ceiling
+behind it, has the cause moved below the ones the file does show. The report says
+when that was done.
 
 ## 7. When it is wrong
 
@@ -482,18 +525,35 @@ structural:
 | Every sample names a different fault | the evidence genuinely does not identify the cause | print the recommended test; that is the answer |
 | Photos ignored | text-only model, or `send_images: 0` | use a vision model, or accept a numbers-only answer |
 | `422 json_schema is not supported` | the server does not implement structured output | `PRINTLAB_LLM_JSON_SCHEMA=0` |
+| `the answer was cut off at N tokens` | a model that thinks before it answers spent its allowance on that | raise *Longest answer* in Settings |
 | `reply carried no text; top-level keys: …` | the endpoint is not the Responses API | point `base_url` at `/v1`, not `/v1/chat/completions` |
 | Blames a slicer setting for wet filament | it cannot know; nothing in the evidence says "hours since dried" | say so in the notes; the prompt tells the model to route that to `measurements_needed` |
 | Flow verdict contradicts experience | the melt ceiling is `ASSUMED` | measure it, put it in the printer's *Hotend limit* field in Settings |
 | "The reading of this file does not match the slicer's" | the analyzer miscounted layers or filament for this slicer's dialect | believe nothing measured in that report; run `printlab features FILE` and file the mismatch with the G-code |
 | The page shows a run as lost | the service restarted while it ran; jobs are in memory | start it again; a finished report would be under Reports |
 
-Every run appends one line to `web.record_path` — the file's numbers, the
-printer's config, the verdict, the agreement. That JSONL is the beginning of the
-corpus `DESIGN.md` §4 asks for. When you know what actually caused a print, edit
-the line: after a few dozen labelled runs you can report a top-1 accuracy for
-this pipeline instead of an opinion about it, which was the whole complaint that
-started the project.
+### Where reports are kept
+
+In one SQLite file beside `web.record_path`, under the same name with `.db`:
+`data/diagnoses.db`. Copy that file and you have a backup. The setting still names
+a `.jsonl` file because that is what reports used to be kept in, and one found
+there at start-up is read in: all of it or none, and then renamed to
+`diagnoses.jsonl.imported`. Nothing reads that file again, except that a report
+you delete is struck from it too. Remove it once you are happy: it doubles the space
+the old reports take. To go back to an older version, export the store to
+`data/diagnoses.jsonl` first (below); that version reads it, and coming forward
+again reads in only what is new.
+
+```sh
+printlab reports export --out reports.jsonl     # every report, one JSON line each
+docker compose exec printlab printlab reports export | jq -r .diagnosis.agreement.primary
+```
+
+Each line has the file's numbers, the printer's config, the verdict and the
+agreement: the beginning of the corpus `DESIGN.md` §4 asks for. When you know what
+actually caused a print, label its line in an export. After a few dozen labelled
+runs you can report a top-1 accuracy for this pipeline instead of an opinion about
+it, which was the whole complaint that started the project.
 
 ## 8. Where this ends up
 
@@ -504,7 +564,7 @@ design's final form. Next, in the order that pays:
    pixel→mm, line width, corner radius. Until then the numbers describe the
    *request*, not the *result*, and the loop's accept/reject gate has nothing to
    compare against.
-2. Labelled runs in `data/diagnoses.jsonl` → measured accuracy → a gradient
+2. Labelled runs from `printlab reports export` → measured accuracy → a gradient
    boosted model over the same features, which will probably beat the VLM
    offline, at zero cost per call.
 3. `examples/klipper/printlab.cfg`'s first-layer watch feeding snapshots into the

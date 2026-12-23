@@ -327,6 +327,26 @@ const state = {
   sentDraft: new Map(), // job id -> state.draft when it was sent
   direct: null, // a diagnosis running on the one-request route
   reports: new Map(),
+  // The list of reports as it was last drawn, kept so that coming back from a
+  // report is coming back to the same place in it.
+  list: {
+    rows: [],
+    total: 0,
+    all: 0,
+    printers: [],
+    recording: null,
+    more: false,
+    q: "",
+    printer: null, // null is every printer; "" is the reports made without one
+    token: 0,
+    loading: false,
+    error: null,
+    drawn: false,
+    stale: true,
+    scroll: 0,
+    picking: false,
+    picked: new Set(),
+  },
   run: { token: 0, timer: null, tick: null },
   settings: { loaded: false, dirty: false, keyAction: "keep", data: null },
 };
@@ -362,7 +382,7 @@ const TAB_OF = {
 };
 
 function parseRoute() {
-  const raw = location.hash.replace(/^#\/?/, "");
+  const [raw, query = ""] = location.hash.replace(/^#\/?/, "").split(/\?(.*)/s);
   const cut = raw.indexOf("/");
   const head = cut < 0 ? raw : raw.slice(0, cut);
   let arg = "";
@@ -373,7 +393,16 @@ function parseRoute() {
   }
   if (head === "run") return arg ? { view: "run", id: arg } : { view: "compose" };
   if (head === "report") return arg ? { view: "report", id: arg } : { view: "reports" };
-  if (head === "reports" || head === "method" || head === "settings") return { view: head };
+  if (head === "reports") {
+    const params = new URLSearchParams(query);
+    return { view: "reports", q: params.get("q") || "", printer: params.get("printer") };
+  }
+  // `settings/printer/NAME` and `settings/filament/PROFILE` open at that entry.
+  if (head === "settings") {
+    const slash = arg.indexOf("/");
+    return slash < 0 ? { view: "settings" } : { view: "settings", kind: arg.slice(0, slash), name: arg.slice(slash + 1) };
+  }
+  if (head === "method") return { view: head };
   return { view: "compose" };
 }
 
@@ -383,6 +412,8 @@ function go(hash, replace) {
 }
 
 function show(route, first) {
+  const from = state.route.view;
+  if (from === "reports") state.list.scroll = window.scrollY;
   state.route = route;
   stopRun();
   for (const section of document.querySelectorAll("[data-view]")) {
@@ -401,8 +432,9 @@ function show(route, first) {
   else if (route.view === "method") enterMethod();
   else if (route.view === "settings") enterSettings();
   if (!first) {
-    window.scrollTo(0, 0);
-    $("main").focus({ preventScroll: true });
+    window.scrollTo(0, route.view === "reports" && from === "report" ? state.list.scroll : 0);
+    // Settings opened at one entry has put the focus there.
+    if (!(route.view === "settings" && route.kind)) $("main").focus({ preventScroll: true });
   }
 }
 
@@ -512,6 +544,8 @@ async function refreshHealth() {
   }
   renderPrinterButton();
   if ($("printer-dialog").open) renderPrinterList();
+  // Settings may have been drawn before this answer came.
+  for (const row of $("s-printers").querySelectorAll(".printer")) syncPrinterRow(row);
 }
 
 /** A run that was started before the page was closed or put to sleep. */
@@ -527,6 +561,7 @@ async function resumeJob() {
     store.set("localStorage", KEY_JOB, null);
     if (job.status === "done" && job.report) {
       state.reports.set(job.report.id, job.report);
+    state.list.stale = true;
       toast("The diagnosis you started is ready.");
       go(`#/report/${encodeURIComponent(job.report.id)}`);
     }
@@ -776,6 +811,9 @@ function renderPrints() {
     const reach = P.searched ? ` in the last ${P.searched} prints` : "";
     const found = plural(P.total, "match", "matches");
     $("history-note").textContent = P.list.length < P.total ? `${P.list.length} of ${found}${reach}` : `${found}${reach}`;
+  } else if (P.more && P.total <= P.list.length) {
+    // Some versions of Moonraker do not say how many there are in all.
+    $("history-note").textContent = `the last ${P.list.length} prints`;
   } else if (P.total > P.list.length) $("history-note").textContent = `${P.list.length} of ${P.total} prints`;
   else $("history-note").textContent = plural(P.list.length, "print");
 }
@@ -1296,6 +1334,7 @@ function enterRun(id) {
   state.run.sig = "";
   $("run-title").textContent = "Working on it";
   $("run-sub").textContent = "";
+  $("run-usual").textContent = "";
   $("run-error").hidden = true;
   $("run-clock").hidden = false;
   $("run-note").hidden = false;
@@ -1313,10 +1352,26 @@ function enterRun(id) {
     if (run.error) runFailed(run.error, run.status);
     return;
   }
+  showUsualTime();
   $("run-note").textContent = "You can lock your phone or leave this page. The report will be waiting under Reports.";
   renderStages(null, "running", samples);
   startClock(0);
   poll(id, token);
+}
+
+/** Two minutes with nothing to compare them to is a long time. The last report
+ *  says how long this model takes on this network. */
+async function showUsualTime() {
+  const token = state.run.token;
+  try {
+    const body = await api("/api/reports?limit=1");
+    const last = (body.reports || [])[0];
+    const model = state.cfg && state.cfg.llm && state.cfg.llm.model;
+    if (token !== state.run.token || !last || !last.model_seconds || last.model !== model) return;
+    $("run-usual").textContent = `The last one took ${fmtDuration(last.model_seconds)}.`;
+  } catch {
+    /* the clock is enough */
+  }
 }
 
 async function poll(id, token) {
@@ -1352,6 +1407,7 @@ async function poll(id, token) {
   store.set("localStorage", KEY_JOB, null);
   if (job.status === "done" && job.report) {
     state.reports.set(job.report.id, job.report);
+    state.list.stale = true;
     clearDraftIfSent(state.sentDraft.get(id));
     state.sentDraft.delete(id);
     go(`#/report/${encodeURIComponent(job.report.id)}`, true);
@@ -1366,6 +1422,7 @@ function runFailed(message, status) {
   clearTimeout(state.run.timer);
   $("run-title").textContent = "It did not finish";
   $("run-clock").hidden = true;
+  $("run-usual").textContent = "";
   $("run-note").hidden = true;
   $("run-error").hidden = false;
   $("run-error-text").textContent = sentenceCase(message);
@@ -1395,7 +1452,7 @@ async function enterReport(id) {
       if (state.route.view !== "report" || state.route.id !== id) return;
       const gone = e.status === 404;
       const text = gone
-        ? "That report is not kept any more. Without a record file, reports last only until the service restarts."
+        ? "There is no such report. It was deleted, or it was made while reports were not being kept."
         : e.message;
       box.replaceChildren(
         problemBox(text, gone ? null : () => enterReport(id)),
@@ -1413,6 +1470,18 @@ function section(title, small, ...kids) {
   if (small) head.append(" ", h("small", { text: small }));
   return h("section", null, head, ...kids);
 }
+
+/** A section that is looked up rather than read: on a phone it is its heading
+ *  until it is tapped, so that what to do is not nine screens long. */
+function lookUp(node) {
+  if (!node || WIDE.matches) return node;
+  const [head, ...rest] = [...node.childNodes];
+  node.replaceChildren(h("details", { class: "lookup" }, h("summary", null, head), ...rest));
+  return node;
+}
+
+/** `under_extrusion` in the middle of a sentence, as words. */
+const plainIds = (text) => String(text).replace(/\b[a-z]+(?:_[a-z]+)+\b/g, words);
 
 /** A setting's name in words, from what the report itself carries. */
 function labeller(report) {
@@ -1482,7 +1551,11 @@ function verdictNode(report) {
   if (rest) node.append(h("p", { class: "prose", text: rest }));
   const agree = agreementNode(a);
   if (agree) node.append(agree);
-  const caveats = (report.warnings || []).filter((w) => !String(w).startsWith(DISAGREED));
+  // An assumed ceiling has a section of its own that says what to do about it.
+  const guessed = guesses(report).length > 0;
+  const caveats = (report.warnings || []).filter(
+    (w) => !String(w).startsWith(DISAGREED) && !(guessed && /^the melt ceiling for .* is assumed/.test(w))
+  );
   if (caveats.length) {
     const list = h("ul", { class: "plain" });
     for (const w of caveats) list.append(h("li", { text: sentenceCase(w) }));
@@ -1527,7 +1600,9 @@ function changeDetail(c, usable, showHow) {
   const tags = h("div", { class: "tags" });
   if (c.current_from === "file") tags.append(h("span", { class: "tag measured", text: "now, read from the file" }));
   else if (c.current && c.current !== "unknown") tags.append(h("span", { class: "tag", text: "now, as the model read it" }));
-  if (usable > 1) {
+  if (c.origin === "maker") tags.append(h("span", { class: "tag measured", text: "the maker's figure" }));
+  else if (c.origin === "file") tags.append(h("span", { class: "tag measured", text: "from the file; no answer named it" }));
+  if (usable > 1 && c.support > 0) {
     tags.append(h("span", { class: c.support >= usable ? "tag ok" : "tag", text: `${c.support} of ${usable} answers` }));
   }
   if (c.clamped_from !== null && c.clamped_from !== undefined) {
@@ -1560,9 +1635,9 @@ function changeDetail(c, usable, showHow) {
 function changeAbout(c, showHow) {
   const list = h("ul", { class: "plain about" });
   if (!showHow && c.how_to_open) list.append(h("li", { text: `Opens from ${c.how_to_open}.` }));
-  list.append(h("li", null, "Name in a profile file: ", h("code", { text: c.config_key || c.key })));
+  if (c.scope !== "plate") list.append(h("li", null, "Name in a profile file: ", h("code", { text: c.config_key || c.key })));
   if (c.scope_note) list.append(h("li", { text: sentenceCase(c.scope_note) }));
-  list.append(h("li", { text: `The model's confidence: ${Math.round((c.confidence || 0) * 100)}%` }));
+  if (c.support > 0) list.append(h("li", { text: `The model's confidence: ${Math.round((c.confidence || 0) * 100)}%` }));
   return list;
 }
 
@@ -1578,6 +1653,7 @@ function changeNode(c, index, usable, showHow) {
   );
   // Never folded away: this is the file saying the change will not help.
   if (c.caution) node.append(h("p", { class: "note" }, h("b", { text: "The file argues against this. " }), c.caution));
+  if (c.mind) node.append(h("p", { class: "note mind" }, h("b", { text: "Mind: " }), `${c.mind}.`));
   const detail = changeDetail(c, usable, showHow);
   if (first) {
     node.append(...detail, h("details", { class: "fold" }, h("summary", { text: "About this setting" }), changeAbout(c, showHow)));
@@ -1618,6 +1694,53 @@ function changesSection(d) {
   );
 }
 
+/** The numbers this report had to do without, that a person can supply, and
+ *  where. Only those still missing now: an old report does not ask for what
+ *  has been entered since. */
+function guesses(report) {
+  const ev = report.evidence || {};
+  const cfg = state.cfg || {};
+  const out = [];
+  const printer = ev.printer && printerByName(ev.printer.name);
+  if (ev.printer && ev.printer.ceiling_measured === false && printer && !printer.ceiling_measured) {
+    out.push({
+      what: `What this hotend melts. ${trimNum(ev.printer.ceiling_mm3_s, 1)} mm³/s was assumed, so the report cannot say whether the flow is too much.`,
+      how: "Print OrcaSlicer's max flow rate calibration, and enter the flow where the surface first goes bad.",
+      label: "Enter the measured limit",
+      href: `#/settings/printer/${encodeURIComponent(printer.name)}`,
+    });
+  }
+  const profile = (ev.sliced_with || {}).filament_profile;
+  const known = (cfg.filaments || []).some((f) => profile && profile.toLowerCase().includes(f.name.trim().toLowerCase()));
+  if (profile && cfg.filaments && !ev.maker && !known) {
+    out.push({
+      what: `What the maker of ${profile} says about it. The file has only the range typed into the profile, and no speed.`,
+      how: "Copy the nozzle temperature and the top speed from the spool or its data sheet.",
+      label: "Enter the maker's figures",
+      href: `#/settings/filament/${encodeURIComponent(profile)}`,
+    });
+  }
+  return out;
+}
+
+function guessesSection(report) {
+  const items = guesses(report);
+  if (!items.length) return null;
+  const list = h("ul", { class: "checks" });
+  for (const g of items) {
+    list.append(
+      h(
+        "li",
+        { class: "checkitem ask" },
+        h("p", { text: g.what }),
+        h("p", { class: "sub", text: g.how }),
+        h("p", null, h("a", { class: "btn small", href: g.href, text: g.label }))
+      )
+    );
+  }
+  return section("Numbers this report did without", "entered once, used in every report after", list);
+}
+
 function checksSection(checks) {
   if (!checks.length) return null;
   const list = h("ol", { class: "checks" });
@@ -1654,9 +1777,11 @@ function testNode(t) {
   const head = h("h3", null, t.name || sentenceCase(words(String(t.id || "").split("@")[0])));
   if (t.minutes) head.append(h("span", { class: "tag", text: `${fmtMinutes(t.minutes)} print` }));
   const node = h("li", { class: "checkitem" }, head);
-  if (t.why) node.append(h("p", { class: "why", text: sentenceCase(t.why) }));
+  if (t.why) node.append(h("p", { class: "why", text: `${sentenceCase(t.why).replace(/\.$/, "")}.` }));
   const apart = (t.separates || []).map(words);
   if (apart.length) node.append(h("p", { class: "sub", text: `Tells apart: ${apart.join(", ")}.` }));
+  if (t.how) node.append(h("p", { class: "sub", text: `${t.how}.` }));
+  if (t.then) node.append(h("p", { class: "sub", text: `Then ${t.then}.` }));
   if (t.generate) node.append(h("p", { class: "sub", text: "Make the file with:" }), codeLine(t.generate));
   if (t.runtime_scripts) {
     node.append(h("p", { class: "sub", text: "It steps through these while it prints:" }), codeLine(t.runtime_scripts));
@@ -1673,12 +1798,12 @@ function openSection(report) {
   const kids = [];
   if (apart.length || needed.length) {
     const list = h("ul", { class: "plain" });
-    for (const x of apart) list.append(h("li", null, h("b", { text: "Cannot tell apart: " }), x));
-    for (const x of needed) list.append(h("li", null, h("b", { text: "Would settle it: " }), x));
+    for (const x of apart) list.append(h("li", null, h("b", { text: "Cannot tell apart: " }), plainIds(x)));
+    for (const x of needed) list.append(h("li", null, h("b", { text: "Would settle it: " }), plainIds(x)));
     kids.push(list);
   }
   if (tests.length) {
-    kids.push(h("h3", { class: "sublead", text: "The cheapest print that settles it" }));
+    kids.push(h("h3", { class: "sublead", text: tests.length === 1 ? "The print that settles it" : "The prints that settle it" }));
     kids.push(h("ol", { class: "checks" }, ...tests.map(testNode)));
   }
   return section("Still open", "what this evidence cannot say", ...kids);
@@ -1919,7 +2044,13 @@ function footNode(report) {
       raw.append(h("pre", { class: "raw", text: JSON.stringify(report.evidence, null, 2) }));
     }
   });
-  foot.append(actions, h("p", { class: "sub", text: about.join(" · ") }), raw);
+  const remove = h("button", { type: "button", class: "btn quiet danger", text: "Delete this report" });
+  remove.addEventListener("click", async () => {
+    remove.disabled = true;
+    if (await deleteReports([report.id])) go("#/reports");
+    remove.disabled = false;
+  });
+  foot.append(actions, h("p", { class: "sub", text: about.join(" · ") }), raw, h("div", { class: "row" }, remove));
   return foot;
 }
 
@@ -1932,8 +2063,9 @@ function reportNodes(report) {
     { class: "col" },
     changesSection(d),
     checksSection(d.checks || []),
+    guessesSection(report),
     ruledOutSection(d.ruled_out || [], label),
-    openSection(report)
+    lookUp(openSection(report))
   );
   const dropped = droppedNode(d.rejected || []);
   if (dropped) todo.append(h("section", null, dropped));
@@ -1941,9 +2073,9 @@ function reportNodes(report) {
     "div",
     { class: "col" },
     findingsSection(ev.findings || []),
-    flowSection(ev),
-    fileSection(report),
-    causesSection(d.causes || [])
+    lookUp(flowSection(ev)),
+    lookUp(fileSection(report)),
+    lookUp(causesSection(d.causes || []))
   );
   return [verdictNode(report), todo, why, footNode(report)];
 }
@@ -1952,12 +2084,18 @@ function reportNodes(report) {
 // the list of reports, and the method
 // ---------------------------------------------------------------------------
 
-function reportRow(r) {
-  const row = h(
-    "a",
-    { class: "reportrow", href: `#/report/${encodeURIComponent(r.id)}` },
-    h("b", { text: r.headline || sentenceCase(words(r.primary)) || "No verdict" })
-  );
+const REPORTS_PAGE = 30;
+/** Most the service lists or deletes in one request. */
+const REPORTS_MOST = 100;
+
+/** What a row says: the fault, a line of the verdict, the first change, and
+ *  which print it was. */
+function reportBody(r) {
+  const also = (r.also || []).map(words);
+  const title = h("b", null, sentenceCase(words(r.primary)) || "No verdict");
+  if (also.length) title.append(h("span", { class: "also", text: `, ${also.slice(0, 2).join(", ")}` }));
+  const out = [title];
+  if (r.headline) out.push(h("span", { class: "said", text: r.headline }));
   const c = r.first_change;
   if (c && c.label) {
     const to = c.value !== null && c.value !== undefined ? trimNum(c.value) : c.value_text;
@@ -1965,36 +2103,119 @@ function reportRow(r) {
     if (to && c.current && c.current !== "unknown") line.append(`${c.current} → `);
     line.append(h("span", { class: "to", text: to ? `${to}${c.unit ? ` ${c.unit}` : ""}` : "change it" }));
     if (r.changes > 1) line.append(`, and ${r.changes - 1} more`);
-    row.append(line);
+    out.push(line);
   }
-  const printer = printerByName(r.printer);
   const about = [
     shortName(r.file),
-    printer ? printer.label || printer.name : r.printer,
+    r.printer ? printerLabel(r.printer) : "",
     fmtWhen(r.at),
     r.usable > 1 ? `${r.votes} of ${r.usable} answers agree` : "",
   ].filter(Boolean);
-  row.append(h("span", { class: "sub", text: about.join(" · ") }));
-  return row;
+  out.push(h("span", { class: "sub", text: about.join(" · ") }));
+  return out;
 }
 
-async function enterReports() {
-  const box = $("reports");
-  box.replaceChildren(...skeletons(3));
-  let body;
-  try {
-    body = await api("/api/reports?limit=30");
-  } catch (e) {
-    if (state.route.view !== "reports") return;
-    box.replaceChildren(problemBox(e.message, enterReports));
-    return;
+/** A printer that has since been removed from the settings keeps its name. */
+function printerLabel(name) {
+  const printer = printerByName(name);
+  return printer ? printer.label || printer.name : name;
+}
+
+function reportRow(r) {
+  const L = state.list;
+  if (!L.picking) return h("a", { class: "reportrow", href: `#/report/${encodeURIComponent(r.id)}` }, ...reportBody(r));
+  const on = L.picked.has(r.id);
+  const box = h("input", { type: "checkbox", value: r.id });
+  box.checked = on;
+  return h("label", { class: on ? "reportrow picking picked" : "reportrow picking" }, box, h("span", { class: "reportrow-body" }, ...reportBody(r)));
+}
+
+const reportsHash = () => {
+  const L = state.list;
+  const params = new URLSearchParams();
+  if (L.q) params.set("q", L.q);
+  if (L.printer !== null) params.set("printer", L.printer);
+  const text = params.toString();
+  return text ? `#/reports?${text}` : "#/reports";
+};
+
+function enterReports() {
+  const L = state.list;
+  const { q, printer } = state.route;
+  const same = L.drawn && L.q === q && L.printer === printer;
+  L.q = q;
+  L.printer = printer;
+  $("reports-search").value = q;
+  if (same) {
+    renderReports();
+    // What is on the screen stays there while it is brought up to date.
+    if (L.stale || L.rows.length <= REPORTS_MOST) loadReports({ quiet: true });
+  } else {
+    stopPicking();
+    loadReports();
   }
-  if (state.route.view !== "reports") return;
-  $("reports-note").textContent = body.recording
-    ? "Every diagnosis is kept in the record file, so these are still here after a restart."
-    : "The record file is switched off, so these last until the service restarts.";
-  const rows = body.reports || [];
-  if (!rows.length) {
+}
+
+/** Read the list: from the start, or the next page of it. `quiet` reads again
+ *  as many as are shown, without taking them away first. */
+async function loadReports({ append = false, quiet = false } = {}) {
+  const L = state.list;
+  const token = ++L.token;
+  const fromMore = append && document.activeElement === $("reports-more");
+  const params = new URLSearchParams({
+    limit: String(quiet ? Math.min(REPORTS_MOST, Math.max(REPORTS_PAGE, L.rows.length)) : REPORTS_PAGE),
+    offset: String(append ? L.rows.length : 0),
+    tz: String(-new Date().getTimezoneOffset()),
+  });
+  if (L.q) params.set("q", L.q);
+  if (L.printer !== null) params.set("printer", L.printer);
+  L.loading = true;
+  L.error = null;
+  if (append) renderReports();
+  else if (!quiet && !L.drawn) $("reports").replaceChildren(...skeletons(3));
+  else if (!quiet) $("reports-count").textContent = "Searching…";
+  try {
+    const body = await api(`/api/reports?${params}`);
+    if (token !== L.token) return; // a newer question has replaced this one
+    const rows = body.reports || [];
+    // Paged by position: a report that came in between two pages moves the
+    // rest down by one, and its neighbour would be listed twice.
+    const have = new Set(L.rows.map((r) => r.id));
+    L.rows = append ? L.rows.concat(rows.filter((r) => !have.has(r.id))) : rows;
+    L.total = body.total === undefined ? L.rows.length : body.total;
+    L.all = body.all === undefined ? L.rows.length : body.all;
+    L.printers = body.printers || [];
+    L.recording = body.recording;
+    L.more = Boolean(body.has_more);
+    L.drawn = true;
+    L.stale = false;
+  } catch (e) {
+    if (token !== L.token) return;
+    L.error = e.message;
+  }
+  L.loading = false;
+  renderReports();
+  if (fromMore && !$("reports-more").hidden) $("reports-more").focus({ preventScroll: true });
+}
+
+function renderReports() {
+  const L = state.list;
+  const box = $("reports");
+  const none = L.drawn && !L.all && !L.q && L.printer === null;
+  $("reports-find").hidden = !L.drawn || none;
+  $("reports-head").hidden = !L.drawn || none;
+  $("reports-more").hidden = !L.more || Boolean(L.error);
+  $("reports-more").disabled = L.loading;
+  $("reports-more").textContent = L.loading ? "Reading…" : "Show more";
+  if (L.drawn) {
+    $("reports-note").textContent = L.recording
+      ? "Every diagnosis is kept here until you delete it."
+      : "Reports are not being kept: these last until the service restarts.";
+  }
+  if (L.error) {
+    // The rows already read are still true. A first read that failed has none.
+    box.replaceChildren(problemBox(L.error, () => loadReports()), ...L.rows.map(reportRow));
+  } else if (none) {
     box.replaceChildren(
       h(
         "div",
@@ -2003,9 +2224,144 @@ async function enterReports() {
         h("a", { class: "btn small", href: "#/", text: "Start one" })
       )
     );
-    return;
+  } else if (!L.rows.length) {
+    const clear = h("button", { type: "button", class: "btn small", text: "Show all reports" });
+    clear.addEventListener("click", () => go("#/reports"));
+    box.replaceChildren(h("div", { class: "empty" }, h("p", { text: "No report matches." }), clear));
+  } else {
+    box.replaceChildren(...L.rows.map(reportRow));
   }
-  box.replaceChildren(...rows.map(reportRow));
+  renderPrinterFilter();
+  const many = (n) => n.toLocaleString();
+  const narrowed = L.q || L.printer !== null;
+  const reports = `${many(L.total)} ${L.total === 1 ? "report" : "reports"}`;
+  let count = narrowed ? `${reports} of ${many(L.all)}` : reports;
+  if (L.rows.length < L.total) count = `The newest ${many(L.rows.length)} of ${reports}${narrowed ? " that match" : ""}`;
+  $("reports-count").textContent = count;
+  $("reports-select").hidden = !L.rows.length && !L.picking;
+  renderPicking();
+}
+
+/** Every printer with a report that matches the words, and the chosen one
+ *  whether or not it has any. */
+function renderPrinterFilter() {
+  const L = state.list;
+  const select = $("reports-printer");
+  const list = L.printers.slice();
+  if (L.printer !== null && !list.some((p) => p.name === L.printer)) list.push({ name: L.printer, count: 0 });
+  const matching = L.printers.reduce((n, p) => n + p.count, 0);
+  // A name could be anything; "=" keeps it apart from "all".
+  const options = [h("option", { value: "all", text: `All printers (${matching.toLocaleString()})` })];
+  for (const p of list) {
+    const name = p.name === "" ? "No printer" : printerLabel(p.name);
+    options.push(h("option", { value: `=${p.name}`, text: `${name} (${p.count.toLocaleString()})` }));
+  }
+  select.replaceChildren(...options);
+  select.value = L.printer === null ? "all" : `=${L.printer}`;
+}
+
+function renderPicking() {
+  const L = state.list;
+  const n = L.picked.size;
+  $("reports-bar").hidden = !L.picking;
+  $("reports-select").textContent = L.picking ? "Done" : "Select";
+  $("reports-select").setAttribute("aria-pressed", String(L.picking));
+  $("reports-delete").disabled = !n;
+  $("reports-delete").textContent = n ? `Delete ${n}` : "Delete";
+  $("reports-picked").textContent = n ? `${plural(n, "report")} selected` : "Tap the reports to delete.";
+}
+
+function stopPicking() {
+  state.list.picking = false;
+  state.list.picked.clear();
+}
+
+/** Ask, delete, and take them out of everything the page still holds. */
+async function deleteReports(ids) {
+  const one = ids.length === 1;
+  const yes = await confirmAsk({
+    title: one ? "Delete this report?" : `Delete ${ids.length} reports?`,
+    text: `${one ? "It is" : "They are"} removed from the service for good, with any photos saved beside ${one ? "it" : "them"}. This cannot be undone.`,
+    yes: one ? "Delete" : `Delete ${ids.length}`,
+  });
+  if (!yes) return false;
+  $("reports-delete").disabled = true;
+  $("reports-picked").textContent = "Deleting…";
+  try {
+    if (one) await api(`/api/reports/${encodeURIComponent(ids[0])}`, { method: "DELETE" });
+    else await postJson("/api/reports/delete", { ids });
+  } catch (e) {
+    // Gone already, from another device: that is what was asked for.
+    if (!(one && e.status === 404)) {
+      toast(sentenceCase(e.message));
+      return false;
+    }
+  }
+  const L = state.list;
+  const gone = new Set(ids);
+  for (const id of ids) state.reports.delete(id);
+  const before = L.rows.length;
+  L.rows = L.rows.filter((r) => !gone.has(r.id));
+  L.total -= before - L.rows.length;
+  L.all -= before - L.rows.length;
+  L.stale = true;
+  toast(one ? "Deleted." : `${ids.length} reports deleted.`);
+  return true;
+}
+
+function wireReports() {
+  const L = state.list;
+  const ask = () => {
+    L.q = $("reports-search").value.trim();
+    const value = $("reports-printer").value;
+    L.printer = value && value !== "all" ? value.slice(1) : null;
+    stopPicking();
+    // The address carries the question, so that Back and a reload keep it, and
+    // each letter typed is not a page to go back through.
+    history.replaceState(null, "", reportsHash());
+    state.route = parseRoute();
+    loadReports();
+  };
+  $("reports-search").addEventListener("input", debounce(ask, 250));
+  $("reports-printer").addEventListener("change", ask);
+  $("reports-find").addEventListener("submit", (ev) => {
+    ev.preventDefault();
+    $("reports-search").blur();
+  });
+  $("reports-more").addEventListener("click", () => loadReports({ append: true }));
+  $("reports-select").addEventListener("click", () => {
+    if (L.picking) stopPicking();
+    else L.picking = true;
+    renderReports();
+  });
+  $("reports-cancel").addEventListener("click", () => {
+    stopPicking();
+    renderReports();
+    $("reports-select").focus();
+  });
+  $("reports").addEventListener("change", (ev) => {
+    const box = ev.target;
+    if (box.type !== "checkbox") return;
+    if (box.checked && L.picked.size >= REPORTS_MOST) {
+      box.checked = false;
+      toast(`${REPORTS_MOST} at a time.`);
+      return;
+    }
+    if (box.checked) L.picked.add(box.value);
+    else L.picked.delete(box.value);
+    box.closest(".reportrow").classList.toggle("picked", box.checked);
+    renderPicking();
+  });
+  $("reports-delete").addEventListener("click", async () => {
+    if (!(await deleteReports([...L.picked]))) {
+      renderPicking();
+      return;
+    }
+    stopPicking();
+    renderReports();
+    $("reports-select").focus();
+    loadReports({ quiet: true });
+  });
 }
 
 let methodShown = false;
@@ -2049,9 +2405,36 @@ function markDirty(dirty) {
 }
 
 async function enterSettings() {
+  const { kind, name } = state.route;
   // A draft that was left for another tab is still here, untouched.
-  if (state.settings.loaded && state.settings.dirty) return;
-  await loadSettings();
+  if (!(state.settings.loaded && state.settings.dirty)) await loadSettings();
+  if (state.route.view !== "settings" || !state.settings.loaded || !kind) return;
+  if (kind === "printer") {
+    const row = [...$("s-printers").querySelectorAll(".printer")].find((r) => r.dataset.original === name);
+    if (!row) return;
+    row.open = true;
+    openAt(row, row.querySelector(".p-ceiling"));
+  } else if (kind === "filament") {
+    const covers = (r) => {
+      const has = r.querySelector(".f-name").value.trim().toLowerCase();
+      return has && name.toLowerCase().includes(has);
+    };
+    let row = [...$("s-filaments").querySelectorAll(".filament")].find(covers);
+    if (!row) {
+      row = filamentRow({ name });
+      $("s-filaments").append(row);
+      renderNoFilaments();
+      markDirty(true);
+    }
+    openAt(row, row.querySelector(".f-temp"));
+  }
+}
+
+/** Bring an entry to the middle of the screen, clear of the bars, and put the
+ *  cursor in the field it was opened for. */
+function openAt(row, field) {
+  field.focus({ preventScroll: true });
+  field.scrollIntoView({ block: "center" });
 }
 
 async function loadSettings() {
@@ -2070,6 +2453,7 @@ async function loadSettings() {
   $("s-samples").value = s.llm.samples;
   $("s-temp").value = s.llm.temperature;
   $("s-timeout").value = s.llm.timeout_secs;
+  $("s-tokens").value = s.llm.max_output_tokens;
   $("s-images").checked = Boolean(s.llm.send_images);
   $("s-schema").checked = Boolean(s.llm.json_schema);
   $("s-notes").value = s.llm.notes || "";
@@ -2080,6 +2464,8 @@ async function loadSettings() {
   const host = $("s-printers");
   host.replaceChildren(...(s.printers || []).map((p) => printerRow(p, false)));
   renderNoPrinters();
+  $("s-filaments").replaceChildren(...(s.filaments || []).map(filamentRow));
+  renderNoFilaments();
   renderAbout(s);
   markDirty(false);
   return true;
@@ -2109,6 +2495,7 @@ function renderKeyState() {
 
 const SOURCE_NAMES = {
   printers: "the printers",
+  filaments: "the filaments",
   "llm.base_url": "base URL",
   "llm.model": "model",
   "llm.api_key": "API key",
@@ -2169,6 +2556,7 @@ function printerRow(p, isNew) {
   row.dataset.diameter = String(p.filament_diameter_mm || 1.75);
   row.dataset.keySaved = p.api_key_set ? "yes" : "";
   row.dataset.keyClear = "";
+  row.dataset.curveClear = "";
   q(".p-name").value = p.name || "";
   q(".p-label").value = p.label && p.label !== p.name ? p.label : "";
   q(".p-url").value = p.url || "";
@@ -2185,7 +2573,7 @@ function printerRow(p, isNew) {
   q(".p-start").checked = Boolean(p.allow_print_start);
   if (p.ceiling_curve_points) {
     q(".p-curve").hidden = false;
-    q(".p-curve").textContent = `A measured curve of ${plural(p.ceiling_curve_points, "point")} is also set for this printer. Saving here keeps it. To change or remove it, edit the config file, then use Reset below.`;
+    q(".p-curve-text").textContent = `A measured curve of ${plural(p.ceiling_curve_points, "point")}, from temperature to flow, is set for this printer, and its prints are held to it. Saving keeps it.`;
   }
   row.open = Boolean(isNew);
   syncPrinterRow(row);
@@ -2223,6 +2611,48 @@ function renderNoPrinters() {
   if (!host.querySelector(".printer")) {
     host.append(h("p", { class: "empty", text: "No printers yet. Add the one whose prints you want to look at." }));
   }
+}
+
+function filamentRow(f) {
+  const row = $("tpl-filament").content.firstElementChild.cloneNode(true);
+  row.querySelector(".f-name").value = f.name || "";
+  row.querySelector(".f-temp").value = f.nozzle_temp_c || "";
+  row.querySelector(".f-speed").value = f.max_speed_mm_s || "";
+  return row;
+}
+
+function renderNoFilaments() {
+  const host = $("s-filaments");
+  const note = host.querySelector(".empty");
+  if (note) note.remove();
+  if (!host.querySelector(".filament")) {
+    host.append(h("p", { class: "empty", text: "None yet. Reports go by the temperature range in the slicer's profile." }));
+  }
+}
+
+/** The filaments as the form has them, or the first thing wrong with them. */
+function collectFilaments() {
+  const out = [];
+  for (const row of $("s-filaments").querySelectorAll(".filament")) {
+    const field = (sel) => row.querySelector(sel);
+    const name = field(".f-name").value.trim();
+    if (!name) return { problem: "Give the filament the name its profile has in the slicer.", row, field: field(".f-name") };
+    if (out.some((f) => f.name.toLowerCase() === name.toLowerCase())) {
+      return { problem: `Two filaments are named ${name}.`, row, field: field(".f-name") };
+    }
+    const one = { name };
+    for (const [sel, key, min, max, says] of [
+      [".f-temp", "nozzle_temp_c", 150, 500, "the nozzle temperature is between 150 and 500 °C."],
+      [".f-speed", "max_speed_mm_s", 1, 2000, "the top speed is between 1 and 2000 mm/s."],
+    ]) {
+      const text = field(sel).value.trim();
+      const n = Number(text);
+      if (unreadable(field(sel)) || (text && !(n >= min && n <= max))) return { problem: `${name}: ${says}`, row, field: field(sel) };
+      if (text) one[key] = n;
+    }
+    out.push(one);
+  }
+  return { filaments: out };
 }
 
 /** `Voron 2.4` as a name the service takes: `voron-2-4`. */
@@ -2363,6 +2793,15 @@ function savedPrinters(s) {
   }));
 }
 
+/** The same shape as collectFilaments makes, from what the service sent. */
+function savedFilaments(s) {
+  return (s.filaments || []).map((f) => {
+    const one = { name: f.name };
+    for (const key of ["nozzle_temp_c", "max_speed_mm_s"]) if (f[key]) one[key] = f[key];
+    return one;
+  });
+}
+
 /** True when a number field holds text the browser could not read as one. */
 const unreadable = (field) => Boolean(field.validity && field.validity.badInput);
 
@@ -2373,6 +2812,7 @@ function readNumbers() {
     { id: "s-samples", key: "samples", min: 1, max: 9, whole: true, name: "Answers per diagnosis" },
     { id: "s-temp", key: "temperature", min: 0, max: 2, whole: false, name: "Temperature" },
     { id: "s-timeout", key: "timeout_secs", min: 10, max: 1800, whole: true, name: "The timeout" },
+    { id: "s-tokens", key: "max_output_tokens", min: 500, max: 65536, whole: true, name: "The longest answer" },
   ];
   const out = {};
   for (const r of rules) {
@@ -2399,10 +2839,15 @@ const sameText = (a, b) =>
 /** Only what was changed is sent. A value that came from the environment or
  *  the config file and was not touched stays theirs: saving the model name
  *  must not pin the address as well. */
-function settingsPatch(printers, numbers) {
+function settingsPatch(printers, numbers, filaments) {
   const was = state.settings.data;
   const patch = {};
   if (JSON.stringify(printers) !== JSON.stringify(savedPrinters(was))) patch.printers = printers;
+  const bare = [...$("s-printers").querySelectorAll(".printer")]
+    .filter((row) => row.dataset.curveClear)
+    .map((row) => row.querySelector(".p-name").value.trim());
+  if (bare.length) Object.assign(patch, { printers, clear_curves: bare });
+  if (JSON.stringify(filaments) !== JSON.stringify(savedFilaments(was))) patch.filaments = filaments;
   const llm = {};
   const put = (key, now, before) => {
     if (now !== before) llm[key] = now;
@@ -2412,7 +2857,7 @@ function settingsPatch(printers, numbers) {
   };
   putText("base_url", $("s-base").value, was.llm.base_url);
   putText("model", $("s-model").value, was.llm.model);
-  for (const key of ["samples", "temperature", "timeout_secs"]) {
+  for (const key of ["samples", "temperature", "timeout_secs", "max_output_tokens"]) {
     if (key in numbers) put(key, numbers[key], was.llm[key]);
   }
   put("send_images", $("s-images").checked, Boolean(was.llm.send_images));
@@ -2433,6 +2878,12 @@ async function saveSettings() {
     got.field.focus();
     return;
   }
+  const spools = collectFilaments();
+  if (spools.problem) {
+    settingsMsg(spools.problem, "err");
+    spools.field.focus();
+    return;
+  }
   const typed = readNumbers();
   if (typed.problem) {
     settingsMsg(typed.problem, "err");
@@ -2440,7 +2891,7 @@ async function saveSettings() {
     typed.field.focus();
     return;
   }
-  const patch = settingsPatch(got.printers, typed.numbers);
+  const patch = settingsPatch(got.printers, typed.numbers, spools.filaments);
   if (!Object.keys(patch).length) {
     markDirty(false);
     settingsMsg("Nothing was changed.");
@@ -2648,6 +3099,21 @@ function wireSettings() {
     markDirty(true);
     row.querySelector(".p-name").focus();
   });
+  $("s-add-filament").addEventListener("click", () => {
+    const row = filamentRow({});
+    $("s-filaments").append(row);
+    renderNoFilaments();
+    markDirty(true);
+    row.querySelector(".f-name").focus();
+  });
+  $("s-filaments").addEventListener("click", (ev) => {
+    if (!ev.target.closest(".f-del")) return;
+    ev.target.closest(".filament").remove();
+    renderNoFilaments();
+    markDirty(true);
+    settingsMsg("Removed. Save to make it so, or discard to bring it back.");
+    $("s-add-filament").focus();
+  });
   host.addEventListener("input", (ev) => {
     const row = ev.target.closest(".printer");
     if (row) syncPrinterRow(row);
@@ -2672,6 +3138,12 @@ function wireSettings() {
       markDirty(true);
       settingsMsg("Removed. Save to make it so, or discard to bring it back.");
       (next || $("s-add-printer")).focus();
+    } else if (ev.target.closest(".p-curve-clear")) {
+      row.dataset.curveClear = "yes";
+      row.querySelector(".p-curve-text").textContent = "The curve is removed when you save.";
+      row.querySelector(".p-curve-clear").hidden = true;
+      markDirty(true);
+      row.querySelector(".p-ceiling").focus();
     } else if (ev.target.closest(".p-key-clear")) {
       row.querySelector(".p-key").value = "";
       row.dataset.keyClear = "yes";
@@ -2693,6 +3165,7 @@ function wire() {
     $("main").focus();
   });
   wireCompose();
+  wireReports();
   wireSettings();
   document.addEventListener("visibilitychange", () => {
     if (document.visibilityState !== "visible" || !state.cfg) return;

@@ -229,8 +229,8 @@ Honest list, because these are where the work is:
   the service (element ids, stage names, the content security policy, no parent
   selector), and `serve --demo` makes it quick to try by hand; nothing drives it
   in a browser in CI.
-- The fault-injection corpus. Every diagnosis is already appended to
-  `data/diagnoses.jsonl` as one labelled-ready JSON line; a few dozen runs where
+- The fault-injection corpus. Every diagnosis is already kept in
+  `data/diagnoses.db`, and `printlab reports export` writes labelled-ready JSON lines; a few dozen runs where
   you know the true cause turns this into a measured accuracy.
 - Feeding `recommended_tests` back into `pl-loop`: the report tells you which
   artifact to print (`printlab sweep line-width`) and which runtime lines to send;

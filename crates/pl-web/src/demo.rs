@@ -394,9 +394,7 @@ fn answers() -> [Value; 3] {
         "measurements_needed": ["string area between two towers 100 mm apart, mm², before and after drying"]
     });
     let mut hot_again = hot.clone();
-    hot_again["summary"] = json!(
-        "Too hot and too fast for carbon-fibre ASA: the nozzle strings on every long trip, and the lid of each box is printed over a hollow. Cap the flow first."
-    );
+    hot_again["summary"] = json!("Too hot and too fast for carbon-fibre ASA: the nozzle strings on every long trip, and the lid of each box is printed over a hollow. Cap the flow first.");
     hot_again["changes"] = json!([
         {"setting": "filament_max_volumetric_speed", "direction": "down", "value": 14, "current": 65,
          "why": "65 mm³/s limits nothing; the file peaks at 39.", "confidence": 0.65, "order": 1},

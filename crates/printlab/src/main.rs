@@ -44,6 +44,11 @@ COMMANDS
         print the resolved configuration. Run this in the container before
         blaming the diagnosis for a typo'd URL.
 
+    reports export [--record PATH] [--out FILE]
+        Write every kept report as JSON Lines, oldest first: one line each, in
+        the format the record file had before reports moved to SQLite. Safe
+        while the service runs. --record is the path in web.record_path.
+
     diagnose (--gcode FILE|- | --on-printer PATH --printer NAME)
              [--image PHOTO]... [--notes TEXT] [--printer NAME]
              [--flow-ceiling MM3_S] [--json] [--out REPORT.md]
@@ -157,6 +162,7 @@ fn dispatch(command: &str, args: &[String]) -> Result<(), String> {
         "serve" => serve::serve_cmd(args),
         "ping" => serve::ping_cmd(args),
         "doctor" => serve::doctor_cmd(args),
+        "reports" => serve::reports_cmd(args),
         "diagnose" => diagnose::diagnose_cmd(args),
         "orca" => diagnose::orca_cmd(args),
         "features" => features_cmd(args),
