@@ -787,17 +787,17 @@ impl<B: Backend> App<B> {
 
     /// A place for one more diagnosis, or the reason there is none.
     fn slot(&self) -> Result<Slot, Error> {
-        let taken = self
-            .in_flight
-            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |n| {
-                (n < MAX_DIAGNOSES).then_some(n + 1)
-            });
-        match taken {
-            Ok(_) => Ok(Slot(Arc::clone(&self.in_flight))),
-            Err(_) => Err(Error::Busy(format!(
-                "{MAX_DIAGNOSES} diagnoses are running already; start this one when one of them is done"
-            ))),
+        // Take a ticket, then hand it back if the room was already full.
+        // `fetch_update` is deprecated on current stable and CI runs
+        // `-D warnings`, so the compare-and-set form is not available here.
+        let prev = self.in_flight.fetch_add(1, Ordering::AcqRel);
+        if prev < MAX_DIAGNOSES {
+            return Ok(Slot(Arc::clone(&self.in_flight)));
         }
+        self.in_flight.fetch_sub(1, Ordering::Release);
+        Err(Error::Busy(format!(
+            "{MAX_DIAGNOSES} diagnoses are running already; start this one when one of them is done"
+        )))
     }
 
     /// One of the page's files: from the directory when one was given and has
