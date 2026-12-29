@@ -223,7 +223,17 @@
           </label>
           <label class="finder-printer">
             <span class="visually-hidden">Printer</span>
-            <select id="reports-printer"></select>
+            <input
+              id="reports-printer"
+              type="text"
+              list="reports-printer-list"
+              placeholder="All printers"
+              autocomplete="off"
+              autocapitalize="off"
+              spellcheck="false"
+              enterkeyhint="search"
+            />
+            <datalist id="reports-printer-list"></datalist>
           </label>
         </form>
         <div id="reports-head" class="list-foot" hidden>

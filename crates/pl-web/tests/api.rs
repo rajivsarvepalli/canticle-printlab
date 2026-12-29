@@ -560,6 +560,16 @@ fn the_page_and_the_service_agree_on_the_words_they_share() {
 }
 
 #[test]
+fn the_report_printer_filter_is_a_searchable_autocomplete() {
+    let (html, js, _) = page_files();
+    assert!(html.contains("id=\"reports-printer\""));
+    assert!(html.contains("list=\"reports-printer-list\""));
+    assert!(html.contains("<datalist id=\"reports-printer-list\">"));
+    assert!(!html.contains("<select id=\"reports-printer\""));
+    assert!(js.contains("reports-printer-list"));
+    assert!(js.contains("data-filter"));
+}
+#[test]
 fn the_page_is_built_for_a_phone() {
     let (html, _, css) = page_files();
     // One finger has to be able to hit every control, and iOS zooms into any

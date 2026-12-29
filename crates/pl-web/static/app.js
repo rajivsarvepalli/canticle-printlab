@@ -2146,6 +2146,7 @@ function enterReports() {
   L.q = q;
   L.printer = printer;
   $("reports-search").value = q;
+  $("reports-printer").dataset.editing = "false";
   if (same) {
     renderReports();
     // What is on the screen stays there while it is brought up to date.
@@ -2246,18 +2247,30 @@ function renderReports() {
  *  whether or not it has any. */
 function renderPrinterFilter() {
   const L = state.list;
-  const select = $("reports-printer");
+  const field = $("reports-printer");
   const list = L.printers.slice();
   if (L.printer !== null && !list.some((p) => p.name === L.printer)) list.push({ name: L.printer, count: 0 });
   const matching = L.printers.reduce((n, p) => n + p.count, 0);
-  // A name could be anything; "=" keeps it apart from "all".
-  const options = [h("option", { value: "all", text: `All printers (${matching.toLocaleString()})` })];
+  const choices = [{ input: "all printers", filter: "all", label: `All printers (${matching.toLocaleString()})` }];
+  // The input holds a friendly, unique label; the option carries the actual
+  // filter value. Printer names are unique, so they can disambiguate labels.
+  const used = new Set(["all printers", "no printer"]);
   for (const p of list) {
     const name = p.name === "" ? "No printer" : printerLabel(p.name);
-    options.push(h("option", { value: `=${p.name}`, text: `${name} (${p.count.toLocaleString()})` }));
+    let input = p.name === "" ? "no printer" : String(name);
+    if (p.name && used.has(input.toLowerCase())) input = `${input} [${p.name}]`;
+    if (p.name) used.add(input.toLowerCase());
+    choices.push({ input, filter: `=${p.name}`, label: `${name} (${p.count.toLocaleString()})` });
   }
-  select.replaceChildren(...options);
-  select.value = L.printer === null ? "all" : `=${L.printer}`;
+  const selected = L.printer === null ? "all" : `=${L.printer}`;
+  const current = choices.find((choice) => choice.filter === selected) || choices[0];
+  // A background refresh must not replace a query being typed.
+  if (field.dataset.editing !== "true") field.value = current.input;
+  $("reports-printer-list").replaceChildren(
+    ...choices.map((choice) =>
+      h("option", { value: choice.input, label: choice.label, "data-filter": choice.filter })
+    )
+  );
 }
 
 function renderPicking() {
@@ -2311,10 +2324,9 @@ async function deleteReports(ids) {
 
 function wireReports() {
   const L = state.list;
+  const printer = $("reports-printer");
   const ask = () => {
     L.q = $("reports-search").value.trim();
-    const value = $("reports-printer").value;
-    L.printer = value && value !== "all" ? value.slice(1) : null;
     stopPicking();
     // The address carries the question, so that Back and a reload keep it, and
     // each letter typed is not a page to go back through.
@@ -2322,8 +2334,37 @@ function wireReports() {
     state.route = parseRoute();
     loadReports();
   };
+  const choosePrinter = () => {
+    const option = Array.from($("reports-printer-list").options).find((one) => one.value === printer.value);
+    printer.dataset.editing = "false";
+    if (!option) {
+      renderPrinterFilter();
+      return false;
+    }
+    const value = option.dataset.filter;
+    if (!value) {
+      renderPrinterFilter();
+      return false;
+    }
+    const next = value === "all" ? null : value.slice(1);
+    if (L.printer === next) {
+      renderPrinterFilter();
+      return true;
+    }
+    L.printer = next;
+    ask();
+    return true;
+  };
   $("reports-search").addEventListener("input", debounce(ask, 250));
-  $("reports-printer").addEventListener("change", ask);
+  printer.addEventListener("input", () => {
+    printer.dataset.editing = "true";
+  });
+  printer.addEventListener("change", choosePrinter);
+  printer.addEventListener("keydown", (ev) => {
+    if (ev.key !== "Enter") return;
+    ev.preventDefault();
+    choosePrinter();
+  });
   $("reports-find").addEventListener("submit", (ev) => {
     ev.preventDefault();
     $("reports-search").blur();
