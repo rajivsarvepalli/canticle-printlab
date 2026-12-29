@@ -661,7 +661,7 @@ fn check_base_url(url: &str) -> Result<(), String> {
         .unwrap_or(trimmed);
     let host_ok = rest
         .split_once('/')
-        .map_or_else(|| !rest.is_empty(), |(h, _)| !h.is_empty());
+        .map_or(!rest.is_empty(), |(h, _)| !h.is_empty());
     if trimmed.starts_with("http") && host_ok && trimmed.matches('/').count() <= 3 {
         return Ok(());
     }
