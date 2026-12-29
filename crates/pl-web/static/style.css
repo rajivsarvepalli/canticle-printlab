@@ -492,7 +492,6 @@ input[type="url"],
 input[type="search"],
 input[type="password"],
 input[type="number"],
-select,
 textarea {
   width: 100%;
   min-height: 48px;
@@ -520,7 +519,6 @@ textarea::placeholder {
 }
 
 input:focus-visible,
-select:focus-visible,
 textarea:focus-visible {
   outline: 3px solid var(--focus);
   outline-offset: 1px;
@@ -1761,12 +1759,6 @@ pre.raw {
   display: grid;
   grid-template-columns: minmax(0, 1fr);
   gap: 10px;
-}
-
-/* The arrow is the browser's own: a drawn one would have to be drawn twice. */
-select {
-  appearance: auto;
-  text-overflow: ellipsis;
 }
 
 #reports-head {
